@@ -44,14 +44,18 @@ async def list_devices(request: Request) -> list[DeviceInfo]:
     for schema in schemas.values():
         device = schema.device
         if available_paths:
-            # Schema busPath may contain wildcards (e.g. /debug/hw/lms8001/*/reg).
-            # Match if any available path shares the same chip prefix.
             if device.busPath in available_paths:
                 devices.append(device)
             elif "*" in device.busPath:
+                # Resolve wildcard (e.g. /debug/hw/lms8001/*/reg) to first
+                # matching real path so the frontend never sees a *.
                 prefix = device.busPath.split("*")[0]
-                if any(p.startswith(prefix) for p in available_paths):
-                    devices.append(device)
+                suffix = device.busPath.split("*")[1]
+                for p in available_paths:
+                    if p.startswith(prefix) and p.endswith(suffix):
+                        resolved = device.model_copy(update={"busPath": p})
+                        devices.append(resolved)
+                        break
         else:
             devices.append(device)
 

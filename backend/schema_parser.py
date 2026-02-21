@@ -14,6 +14,7 @@ from .models import (
     Page,
     Register,
     RegisterSchema,
+    RegisterWrite,
 )
 
 log = logging.getLogger(__name__)
@@ -158,10 +159,31 @@ def _parse_register(reg_yaml: dict, data_width: int) -> Register:
     )
 
 
-def _parse_page(page_yaml: dict, data_width: int) -> Page:
+# LMS7002M MAC register (0x0020) channel selection values.
+# Pages with registers at addr >= 0x0100 are channel-specific and need
+# MAC set before reading.  addr < 0x0100 are shared (no MAC needed).
+_LMS7_MAC_ADDR = 0x0020
+_LMS7_MAC_CHA = 0x0001
+_LMS7_CHANNEL_SPECIFIC_MIN = 0x0100
+
+
+def _lms7_page_setup(regs: list[Register]) -> list[RegisterWrite] | None:
+    """Return MAC setup writes if any register on this page is channel-specific."""
+    for r in regs:
+        if r.addrLow >= _LMS7_CHANNEL_SPECIFIC_MIN:
+            return [RegisterWrite(addr=_LMS7_MAC_ADDR, value=_LMS7_MAC_CHA)]
+    return None
+
+
+def _parse_page(page_yaml: dict, data_width: int, chip_name: str = "") -> Page:
     """Parse a single page from YAML."""
     regs = [_parse_register(r, data_width) for r in page_yaml["regs"]]
-    return Page(name=page_yaml["name"], registers=regs)
+
+    page_setup = None
+    if chip_name.lower() == "lms7002m":
+        page_setup = _lms7_page_setup(regs)
+
+    return Page(name=page_yaml["name"], registers=regs, pageSetup=page_setup)
 
 
 def parse_schema_file(filepath: str | Path) -> RegisterSchema | None:
@@ -212,7 +234,7 @@ def parse_schema_file(filepath: str | Path) -> RegisterSchema | None:
         rdMask=rd_mask,
     )
 
-    pages = [_parse_page(p, data_width) for p in doc.get("pages", [])]
+    pages = [_parse_page(p, data_width, name) for p in doc.get("pages", [])]
 
     # Parse top-level enums (x- prefixed keys)
     enums: dict[str, dict[int, str]] = {}

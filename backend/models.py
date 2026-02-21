@@ -38,6 +38,12 @@ class Field(BaseModel):
     isNonContiguous: bool
 
 
+class RegisterWrite(BaseModel):
+    """A single register write (addr + value) for page setup sequences."""
+    addr: int
+    value: int
+
+
 class Register(BaseModel):
     addr: int
     addrLow: int
@@ -51,6 +57,7 @@ class Register(BaseModel):
 class Page(BaseModel):
     name: str
     registers: list[Register]
+    pageSetup: list[RegisterWrite] | None = None
 
 
 class RegisterSchema(BaseModel):
