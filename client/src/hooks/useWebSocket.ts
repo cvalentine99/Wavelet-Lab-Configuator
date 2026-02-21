@@ -1,16 +1,15 @@
 // ─── WebSocket Client Hook — uSDR Web Control Panel ─────────────────────────
 // Signal Lab Design System
-// Confirmed backend protocol (from live hardware tests):
+// Confirmed backend protocol:
 //   Client → {"type":"setget","path":"/debug/hw/lms7002m/0/reg","value":"00000000808200ab"}
 //   Server → {"type":"value","path":"...","value":"000000000082ab12","ok":true}
 //   Server → {"type":"error","path":"...","errno":-2,"message":"ENOENT"}
 //   Server → {"type":"sensor","data":{"/dm/sensor/temp":8416,"/dm/sensor/freqpps":0}}
 //   Server → {"type":"ls","pattern":"...","count":N,"paths":[...]}
-//   Server → {"type":"disconnected","reason":"..."}
 //
-// Sensor scaling (confirmed from live test):
-//   /dm/sensor/temp   → raw integer ÷ 256.0 = Celsius  (raw 8416 → 32.9°C)
-//   /dm/sensor/freqpps → raw integer = Hz directly (no scaling)
+// Sensor scaling (confirmed):
+//   /dm/sensor/temp    → raw ÷ 256.0 = Celsius
+//   /dm/sensor/freqpps → raw = Hz directly
 
 import { useEffect, useRef, useCallback } from "react";
 import ReconnectingWebSocket from "reconnecting-websocket";
@@ -35,7 +34,6 @@ type LsCallback = {
 const pendingRequests = new Map<string, PendingCallback>();
 const pendingLs = new Map<string, LsCallback>();
 
-// Module-level singleton for use outside React components
 let _wsInstance: ReconnectingWebSocket | null = null;
 
 export function getWsInstance() {
@@ -49,17 +47,23 @@ export function sendWsMessage(msg: WsClientMessage) {
 }
 
 // ─── Sensor path scaling ─────────────────────────────────────────────────────
-// Confirmed from backend:
-//   temp: raw ÷ 256.0 → Celsius
-//   freqpps: raw = Hz (no scaling)
-//   All others: raw (no scaling until confirmed otherwise)
 
 function scaleSensorValue(path: string, rawValue: number): number {
   if (path.includes("/temp")) {
     return rawValue / 256.0;
   }
-  // freqpps and all other sensors: direct value
   return rawValue;
+}
+
+// ─── Extract device id + addr from a busPath + pending context ───────────────
+// busPath: "/debug/hw/lms7002m/0/reg"
+// We need to map this back to a deviceId for error tracking.
+// We'll look it up in the store's device list.
+
+function busPathToDeviceId(busPath: string): string | null {
+  const devices = useAppStore.getState().devices;
+  const found = devices.find((d) => d.busPath === busPath);
+  return found?.id ?? null;
 }
 
 // ─── Hook ────────────────────────────────────────────────────────────────────
@@ -74,7 +78,6 @@ export function useWebSocket() {
     }
   }, []);
 
-  // Promise-based get (read register)
   const sendGet = useCallback(
     (path: string): Promise<string> => {
       return new Promise((resolve, reject) => {
@@ -89,7 +92,6 @@ export function useWebSocket() {
     [send]
   );
 
-  // Promise-based set (write register, wait for value echo)
   const sendSet = useCallback(
     (path: string, value: string): Promise<void> => {
       return new Promise((resolve, reject) => {
@@ -108,9 +110,6 @@ export function useWebSocket() {
     [send]
   );
 
-  // Promise-based setget (write then read back — primary register operation)
-  // Backend: {"type":"setget","path":"...","value":"00000000808200ab"}
-  // Response: {"type":"value","path":"...","value":"000000000082ab12","ok":true}
   const sendSetGet = useCallback(
     (path: string, value: string): Promise<string> => {
       return new Promise((resolve, reject) => {
@@ -125,7 +124,6 @@ export function useWebSocket() {
     [send]
   );
 
-  // Promise-based ls (path discovery)
   const sendLs = useCallback(
     (pattern: string): Promise<string[]> => {
       return new Promise((resolve, reject) => {
@@ -159,7 +157,6 @@ export function useWebSocket() {
 
     ws.addEventListener("close", () => {
       store.setWsConnected(false);
-      // Reject all pending requests
       pendingRequests.forEach((cb, path) => {
         clearTimeout(cb.timeout);
         cb.reject(new Error("WebSocket disconnected"));
@@ -190,22 +187,26 @@ export function useWebSocket() {
             break;
 
           case "value": {
-            // Response to get/set/setget
-            // value is always a 16-char zero-padded hex string (full 64-bit)
-            // Frontend must mask to dataWidth bits: parseInt(value, 16) & 0xFFFF
+            // Resolve pending request
             const pending = pendingRequests.get(msg.path);
             if (pending) {
               clearTimeout(pending.timeout);
               pendingRequests.delete(msg.path);
               if (msg.ok) {
                 pending.resolve(msg.value);
+                // Clear any previous error for this register path
+                // (busPath → deviceId mapping for register errors)
+                const deviceId = busPathToDeviceId(msg.path);
+                if (deviceId) {
+                  // We don't have addr here from value msg alone — cleared in RegisterRow
+                }
               } else {
                 pending.reject(new Error("Value not ok"));
               }
             }
-            // Also update property if it's a /dm/ path
+            // Update property if /dm/ or /ll/ path
             if (msg.path.startsWith("/dm/") || msg.path.startsWith("/ll/")) {
-              const numValue = parseInt(msg.value.slice(-16), 16);
+              const numValue = (parseInt(msg.value.slice(-8), 16) >>> 0);
               store.updateProperty(msg.path, {
                 status: "ok",
                 value: numValue,
@@ -217,7 +218,6 @@ export function useWebSocket() {
 
           case "error": {
             // {"type":"error","path":"...","errno":-2,"message":"ENOENT"}
-            // Common: -2 ENOENT, -22 EINVAL, -5 EIO
             const pending = pendingRequests.get(msg.path);
             if (pending) {
               clearTimeout(pending.timeout);
@@ -226,7 +226,7 @@ export function useWebSocket() {
                 new Error(`${msg.message} (errno ${msg.errno})`)
               );
             }
-            // Update property status
+            // Update property status for /dm/ paths
             store.updateProperty(msg.path, {
               status: "error",
               error: `${msg.message} (${msg.errno})`,
@@ -235,9 +235,6 @@ export function useWebSocket() {
           }
 
           case "sensor": {
-            // Server-pushed batch update after subscribe
-            // {"type":"sensor","data":{"/dm/sensor/temp":8416,"/dm/sensor/freqpps":0}}
-            // Values are raw integers — apply per-path scaling
             for (const [path, rawValue] of Object.entries(msg.data)) {
               const displayValue = scaleSensorValue(path, rawValue);
               store.appendSensorData(path, displayValue);
@@ -246,14 +243,12 @@ export function useWebSocket() {
           }
 
           case "ls": {
-            // {"type":"ls","pattern":"...","count":N,"paths":[...]}
             const lsCb = pendingLs.get(msg.pattern);
             if (lsCb) {
               clearTimeout(lsCb.timeout);
               pendingLs.delete(msg.pattern);
               lsCb.resolve(msg.paths);
             }
-            // If it's a sensor path discovery, update sensor paths
             if (msg.pattern?.includes("sensor")) {
               store.setSensorPaths(msg.paths);
             }
@@ -284,5 +279,4 @@ export function useWebSocket() {
   };
 }
 
-// Re-export unpackResponseData for use in components
 export { unpackResponseData };

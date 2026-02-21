@@ -2,18 +2,13 @@
 // Signal Lab Design System | Main register editing interface
 // Toolbar (Save/Load INI) | Page tabs | Register table with field controls
 //
-// Confirmed backend protocol:
-//   Read:  {"type":"setget","path":busPath,"value":"00000000808200ab"} → {"type":"value","value":"000000000082ab12","ok":true}
-//   Write: {"type":"set","path":busPath,"value":"0000000000820082"}
-//   value is always 16-char zero-padded hex (full 64-bit); mask to dataWidth bits
-//
-// INI Import flow (confirmed):
-//   1. POST /api/ini/import with multipart file → {"registers":{"0x0082":171,...}}
-//   2. Iterate map, send {"type":"set","path":busPath,"value":"..."} per register
-//   3. 10ms delay between writes (hardware requirement)
+// Features:
+//   - LS-based multi-instance discovery: scans /debug/hw/<chip>/* to find all instances
+//   - Per-register error badges: ENOENT / EIO shown on each row after failed read
+//   - INI import via POST /api/ini/import with 10ms write delay
 
 import { useCallback, useEffect } from "react";
-import { useAppStore, fetchSchema, postIniImport } from "@/store/useAppStore";
+import { useAppStore, fetchSchema, postIniImport, type RegisterError } from "@/store/useAppStore";
 import { RegisterRow } from "@/components/register/RegisterRow";
 import { useWebSocket } from "@/hooks/useWebSocket";
 import {
@@ -23,6 +18,7 @@ import {
   generateIniContent,
   sleep,
 } from "@/lib/bitfield";
+import type { DeviceInfo } from "@/types";
 import {
   Save,
   Upload,
@@ -31,8 +27,35 @@ import {
   Database,
   AlertCircle,
   Loader2,
+  Search,
 } from "lucide-react";
 import { toast } from "sonner";
+
+// ─── Derive chip name from busPath ────────────────────────────────────────────
+// "/debug/hw/lms7002m/0/reg" → "lms7002m"
+
+function chipNameFromPath(busPath: string): string {
+  return busPath.split("/")[3] ?? "unknown";
+}
+
+// ─── Build a DeviceInfo stub for a discovered instance ───────────────────────
+// When LS returns "/debug/hw/lms7002m/1/reg", create a DeviceInfo based on the
+// existing instance 0 but with updated id, busPath, and desc.
+
+function buildDiscoveredDevice(
+  baseDev: DeviceInfo,
+  newPath: string
+): DeviceInfo {
+  // Extract instance index from path: /debug/hw/lms7002m/1/reg → "1"
+  const parts = newPath.split("/");
+  const instanceIdx = parts[4] ?? "?";
+  return {
+    ...baseDev,
+    id: `${chipNameFromPath(newPath)}_${instanceIdx}`,
+    busPath: newPath,
+    desc: `${baseDev.desc} (inst ${instanceIdx})`,
+  };
+}
 
 export function RegisterEditor() {
   const {
@@ -43,8 +66,10 @@ export function RegisterEditor() {
     setSelectedPageIndex,
     registerValues,
     setRegisterValue,
+    setRegisterError,
     setSchema,
     setIgnoreUpdates,
+    addDevice,
     wsConnected,
   } = useAppStore();
 
@@ -53,7 +78,7 @@ export function RegisterEditor() {
   const device = devices.find((d) => d.id === selectedDeviceId);
   const schema = selectedDeviceId ? schemas[selectedDeviceId] : null;
 
-  // Lazy-load schema from /api/devices/:id/schema when device selected but schema missing
+  // Lazy-load schema when device selected but schema missing
   useEffect(() => {
     if (selectedDeviceId && !schema) {
       fetchSchema(selectedDeviceId)
@@ -90,9 +115,7 @@ export function RegisterEditor() {
 
   const currentPage = schema.pages[selectedPageIndex];
 
-  // ─── Read all registers on current page ──────────────────────────────────
-  // Protocol: setget with read-address packed into 64-bit value
-  // Response value is 16-char hex; mask lower dataWidth bits
+  // ─── Refresh all registers on current page ────────────────────────────────
 
   const handleRefreshPage = useCallback(async () => {
     if (!wsConnected) {
@@ -109,20 +132,31 @@ export function RegisterEditor() {
         try {
           const readHex = packReadValue(device, reg.addrLow);
           const response = await sendSetGet(device.busPath, readHex);
-          // response is 16-char hex; unpack to dataWidth bits
           const data = unpackResponseData(response, device.dataWidth);
           setRegisterValue(device.id, reg.addrLow, data);
+          // Clear any previous error
+          setRegisterError(device.id, reg.addrLow, null);
           successCount++;
         } catch (err) {
           errorCount++;
-          console.warn(`Read failed for 0x${reg.addrLow.toString(16).padStart(4, "0")}: ${err}`);
+          // Parse errno from error message: "ENOENT (errno -2)"
+          const errStr = String(err);
+          const errnoMatch = errStr.match(/errno\s+(-?\d+)/);
+          const msgMatch = errStr.match(/^([A-Z_]+)/);
+          const errno = errnoMatch ? parseInt(errnoMatch[1]) : -1;
+          const message = msgMatch ? msgMatch[1] : errStr.slice(0, 20);
+          setRegisterError(device.id, reg.addrLow, {
+            errno,
+            message,
+            timestamp: Date.now(),
+          });
         }
       }
 
       if (errorCount === 0) {
         toast.success(`Refreshed ${currentPage.name} — ${successCount} registers`);
       } else {
-        toast.warning(`Refreshed ${successCount} registers, ${errorCount} errors`);
+        toast.warning(`Refreshed ${successCount} OK, ${errorCount} errors (see badges)`);
       }
     } finally {
       setIgnoreUpdates(false);
@@ -133,28 +167,66 @@ export function RegisterEditor() {
     device,
     sendSetGet,
     setRegisterValue,
+    setRegisterError,
     setIgnoreUpdates,
   ]);
 
-  // ─── Discover available paths via LS ─────────────────────────────────────
-  // {"type":"ls","pattern":"/debug/hw/lms7002m/*"} → paths array
+  // ─── Multi-instance LS discovery ─────────────────────────────────────────
+  // Sends: {"type":"ls","pattern":"/debug/hw/lms7002m/*"}
+  // Receives: {"type":"ls","paths":["/debug/hw/lms7002m/0/reg","/debug/hw/lms7002m/1/reg",...]}
+  // For each path not already in device list, creates a new DeviceInfo and adds it.
 
-  const handleDiscoverPaths = useCallback(async () => {
+  const handleDiscoverInstances = useCallback(async () => {
     if (!wsConnected) {
       toast.error("Not connected");
       return;
     }
+    const chipName = chipNameFromPath(device.busPath);
+    const pattern = `/debug/hw/${chipName}/*`;
+
     try {
-      const chipName = device.busPath.split("/")[3]; // e.g. "lms7002m"
-      const paths = await sendLs(`/debug/hw/${chipName}/*`);
-      toast.info(`Available paths for ${chipName}: ${paths.join(", ")}`);
+      toast.info(`Scanning ${pattern}…`);
+      const paths = await sendLs(pattern);
+
+      // Filter to only "reg" paths (skip "cal", "dump" etc.)
+      const regPaths = paths.filter((p) => p.endsWith("/reg"));
+
+      let newCount = 0;
+      for (const path of regPaths) {
+        const parts = path.split("/");
+        const instanceIdx = parts[4] ?? "0";
+        const newId = `${chipName}_${instanceIdx}`;
+
+        if (!devices.find((d) => d.id === newId)) {
+          const newDev = buildDiscoveredDevice(device, path);
+          addDevice(newDev);
+          newCount++;
+          // Try to load schema for new instance (same chip type → same schema)
+          fetchSchema(newId)
+            .then((s) => setSchema(newId, s))
+            .catch(() => {
+              // Fallback: copy schema from current device
+              if (schema) {
+                setSchema(newId, {
+                  ...schema,
+                  device: newDev,
+                });
+              }
+            });
+        }
+      }
+
+      if (newCount > 0) {
+        toast.success(`Discovered ${newCount} new instance${newCount > 1 ? "s" : ""} of ${chipName.toUpperCase()}`);
+      } else {
+        toast.info(`No new instances found (${regPaths.length} path${regPaths.length !== 1 ? "s" : ""} total)`);
+      }
     } catch (err) {
-      toast.error(`LS failed: ${err}`);
+      toast.error(`Discovery failed: ${err}`);
     }
-  }, [wsConnected, device, sendLs]);
+  }, [wsConnected, device, devices, schema, sendLs, addDevice, setSchema]);
 
   // ─── Export INI ──────────────────────────────────────────────────────────
-  // Generate INI from current register values in memory
 
   const handleExportIni = useCallback(() => {
     const deviceRegs = registerValues[device.id] || {};
@@ -170,10 +242,6 @@ export function RegisterEditor() {
   }, [device, registerValues]);
 
   // ─── Import INI ──────────────────────────────────────────────────────────
-  // Confirmed flow:
-  //   1. POST /api/ini/import (multipart) → {"registers":{"0x0082":171,...}}
-  //   2. Iterate map, send set message per register with 10ms delay
-  //   3. Update local state
 
   const handleImportIni = useCallback(() => {
     const input = document.createElement("input");
@@ -186,7 +254,6 @@ export function RegisterEditor() {
       let parsed: Record<string, number>;
 
       if (wsConnected) {
-        // Use backend parser: POST /api/ini/import
         try {
           toast.info("Parsing INI via backend…");
           parsed = await postIniImport(file);
@@ -195,7 +262,6 @@ export function RegisterEditor() {
           return;
         }
       } else {
-        // Offline fallback: parse client-side
         try {
           const text = await file.text();
           parsed = parseIniClientSide(text);
@@ -219,31 +285,37 @@ export function RegisterEditor() {
 
       try {
         for (const [addrStr, value] of Object.entries(parsed)) {
-          // addrStr may be "0x0082" or "130" etc.
           const addr = addrStr.startsWith("0x") || addrStr.startsWith("0X")
             ? parseInt(addrStr, 16)
             : parseInt(addrStr, 10);
 
-          // Update local state immediately
           setRegisterValue(device.id, addr, value);
 
           if (wsConnected) {
             try {
               const hexValue = packWriteValue(device, addr, value);
               await sendSet(device.busPath, hexValue);
+              setRegisterError(device.id, addr, null);
               written++;
             } catch (err) {
               errors++;
-              console.warn(`Write failed for 0x${addr.toString(16)}: ${err}`);
+              const errStr = String(err);
+              const errnoMatch = errStr.match(/errno\s+(-?\d+)/);
+              const msgMatch = errStr.match(/^([A-Z_]+)/);
+              setRegisterError(device.id, addr, {
+                errno: errnoMatch ? parseInt(errnoMatch[1]) : -1,
+                message: msgMatch ? msgMatch[1] : "ERR",
+                timestamp: Date.now(),
+              });
             }
-            await sleep(10); // 10ms hardware requirement between writes
+            await sleep(10);
           }
         }
 
         if (errors === 0) {
-          toast.success(`Imported ${count} registers${wsConnected ? ` (${written} written to hardware)` : " (offline — not written)"}`);
+          toast.success(`Imported ${count} registers${wsConnected ? ` (${written} written)` : " (offline)"}`);
         } else {
-          toast.warning(`Imported ${count} registers, ${errors} write errors`);
+          toast.warning(`Imported ${count} registers, ${errors} write errors (see badges)`);
         }
       } catch (err) {
         toast.error(`Import failed: ${err}`);
@@ -252,13 +324,12 @@ export function RegisterEditor() {
       }
     };
     input.click();
-  }, [device, wsConnected, setRegisterValue, setIgnoreUpdates, sendSet]);
+  }, [device, wsConnected, setRegisterValue, setRegisterError, setIgnoreUpdates, sendSet]);
 
   return (
     <div className="flex-1 flex flex-col h-full overflow-hidden">
       {/* Toolbar */}
       <div className="flex items-center gap-2 px-4 py-2 border-b border-border/60 bg-white/60 shrink-0 flex-wrap">
-        {/* Device info */}
         <div className="flex items-center gap-2 mr-2">
           <span className="text-sm font-semibold text-slate-800">
             {device.name}
@@ -271,7 +342,6 @@ export function RegisterEditor() {
 
         <div className="flex-1" />
 
-        {/* Connection warning */}
         {!wsConnected && (
           <div className="flex items-center gap-1 text-xs text-amber-600 bg-amber-50 px-2 py-1 rounded border border-amber-200">
             <AlertCircle className="w-3 h-3" />
@@ -279,7 +349,17 @@ export function RegisterEditor() {
           </div>
         )}
 
-        {/* Actions */}
+        {wsConnected && (
+          <button
+            onClick={handleDiscoverInstances}
+            className="flex items-center gap-1.5 text-xs px-2.5 py-1.5 rounded border border-border bg-white hover:bg-violet-50 hover:border-violet-300 text-slate-600 hover:text-violet-700 transition-colors"
+            title={`Scan /debug/hw/${chipNameFromPath(device.busPath)}/* for all instances`}
+          >
+            <Search className="w-3.5 h-3.5" />
+            Discover
+          </button>
+        )}
+
         <button
           onClick={handleRefreshPage}
           className="flex items-center gap-1.5 text-xs px-2.5 py-1.5 rounded border border-border bg-white hover:bg-sky-50 hover:border-sky-300 text-slate-600 hover:text-sky-700 transition-colors"
@@ -354,10 +434,10 @@ export function RegisterEditor() {
               <th className="px-3 py-2 text-left text-xs font-semibold text-slate-500 uppercase tracking-wide whitespace-nowrap w-24">
                 Address
               </th>
-              <th className="px-3 py-2 text-left text-xs font-semibold text-slate-500 uppercase tracking-wide whitespace-nowrap w-32">
+              <th className="px-3 py-2 text-left text-xs font-semibold text-slate-500 uppercase tracking-wide whitespace-nowrap w-36">
                 Register
               </th>
-              <th className="px-3 py-2 text-left text-xs font-semibold text-slate-500 uppercase tracking-wide whitespace-nowrap w-24">
+              <th className="px-3 py-2 text-left text-xs font-semibold text-slate-500 uppercase tracking-wide whitespace-nowrap w-28">
                 Value
               </th>
               <th className="px-3 py-2 text-left text-xs font-semibold text-slate-500 uppercase tracking-wide">
@@ -392,30 +472,17 @@ export function RegisterEditor() {
           <ChevronRight className="w-3 h-3 inline mr-0.5" />
           {schema.pages[selectedPageIndex].name} page
         </span>
-        <span>
-          {currentPage.registers.length} registers
-        </span>
+        <span>{currentPage.registers.length} registers</span>
         <span>
           {currentPage.registers.reduce((sum, r) => sum + r.fields.length, 0)} fields
         </span>
-        <span className="font-mono-data">
-          {device.busPath}
-        </span>
-        {wsConnected && (
-          <button
-            onClick={handleDiscoverPaths}
-            className="ml-auto text-xs text-sky-500 hover:text-sky-700 underline"
-          >
-            LS paths
-          </button>
-        )}
+        <span className="font-mono-data">{device.busPath}</span>
       </div>
     </div>
   );
 }
 
 // ─── Client-side INI parser (offline fallback) ────────────────────────────────
-// Used when backend is not available; mirrors backend's INI format
 
 function parseIniClientSide(text: string): Record<string, number> {
   const result: Record<string, number> = {};
@@ -429,9 +496,7 @@ function parseIniClientSide(text: string): Record<string, number> {
     const numVal = val.startsWith("0x") || val.startsWith("0X")
       ? parseInt(val, 16)
       : parseInt(val, 10);
-    if (!isNaN(numVal)) {
-      result[key] = numVal;
-    }
+    if (!isNaN(numVal)) result[key] = numVal;
   }
   return result;
 }

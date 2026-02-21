@@ -25,11 +25,8 @@ const MAX_SENSOR_POINTS = 7200; // 2-hour rolling window at 1s interval
 // ─── API helpers ─────────────────────────────────────────────────────────────
 
 function getApiBase(): string {
-  // Derive REST base from the current page origin
-  // In dev: http://localhost:8000 (backend), in prod: same origin
   const stored = localStorage.getItem("usdr_api_base");
   if (stored) return stored;
-  // Default: same host as the WS URL, port 8000
   return `http://${window.location.hostname}:8000`;
 }
 
@@ -56,8 +53,15 @@ export async function postIniImport(
   });
   if (!res.ok) throw new Error(`POST /api/ini/import: ${res.status}`);
   const json = await res.json();
-  // Backend returns { registers: { "0x0082": 171, ... } }
   return json.registers ?? json;
+}
+
+// ─── Register error info ─────────────────────────────────────────────────────
+
+export interface RegisterError {
+  errno: number;
+  message: string;   // e.g. "ENOENT", "EIO"
+  timestamp: number; // Date.now()
 }
 
 // ─── Store actions interface ──────────────────────────────────────────────────
@@ -74,6 +78,7 @@ interface AppActions {
 
   // Devices — loaded from /api/devices
   setDevices: (devices: DeviceInfo[]) => void;
+  addDevice: (device: DeviceInfo) => void;
   setSchema: (deviceId: string, schema: RegisterSchema) => void;
   setDevicesLoading: (loading: boolean) => void;
   setDevicesError: (error: string | null) => void;
@@ -81,6 +86,10 @@ interface AppActions {
   // Register values
   setRegisterValue: (deviceId: string, addr: number, value: number) => void;
   getRegisterValue: (deviceId: string, addr: number) => number;
+
+  // Register errors — per-device, per-address
+  setRegisterError: (deviceId: string, addr: number, error: RegisterError | null) => void;
+  getRegisterError: (deviceId: string, addr: number) => RegisterError | null;
 
   // Properties
   setProperties: (properties: DeviceProperty[]) => void;
@@ -99,16 +108,20 @@ interface AppActions {
   setDemoMode: (demo: boolean) => void;
 }
 
+// registerErrors["lms7002m_0"][0x0082] = { errno: -2, message: "ENOENT", timestamp: ... }
+type RegisterErrorMap = Record<string, Record<number, RegisterError>>;
+
 type FullStore = AppStore & AppActions & {
   devicesLoading: boolean;
   devicesError: string | null;
   demoMode: boolean;
+  registerErrors: RegisterErrorMap;
 };
 
 export const useAppStore = create<FullStore>((set, get) => ({
   // ─── Initial State ──────────────────────────────────────────────────────
   wsConnected: false,
-  wsUrl: "ws://localhost:8000/ws/pipe",
+  wsUrl: localStorage.getItem("usdr_ws_url") || "ws://localhost:8000/ws/pipe",
 
   selectedView: "general",
   selectedDeviceId: null,
@@ -123,9 +136,10 @@ export const useAppStore = create<FullStore>((set, get) => ({
 
   devicesLoading: false,
   devicesError: null,
-  demoMode: true, // true until /api/devices succeeds
+  demoMode: true,
 
   registerValues: {},
+  registerErrors: {},
   properties: DEMO_PROPERTIES,
 
   sensorPaths: DEMO_SENSOR_PATHS,
@@ -138,7 +152,6 @@ export const useAppStore = create<FullStore>((set, get) => ({
 
   setWsConnected: (connected) => {
     set({ wsConnected: connected });
-    // When connected, try to load real devices
     if (connected) {
       const state = get();
       if (state.demoMode) {
@@ -148,7 +161,6 @@ export const useAppStore = create<FullStore>((set, get) => ({
             get().setDevices(devices);
             get().setDemoMode(false);
             get().setDevicesError(null);
-            // Auto-select first device
             if (devices.length > 0 && !get().selectedDeviceId) {
               get().setSelectedDeviceId(devices[0].id);
             }
@@ -170,7 +182,6 @@ export const useAppStore = create<FullStore>((set, get) => ({
 
   setSelectedDeviceId: (id) => {
     set({ selectedDeviceId: id, selectedPageIndex: 0 });
-    // Lazy-load schema if not yet loaded
     if (id && !get().schemas[id]) {
       fetchSchema(id)
         .then((schema) => get().setSchema(id, schema))
@@ -181,6 +192,15 @@ export const useAppStore = create<FullStore>((set, get) => ({
   setSelectedPageIndex: (index) => set({ selectedPageIndex: index }),
 
   setDevices: (devices) => set({ devices }),
+
+  // Add a single device (used by LS discovery for new instances)
+  addDevice: (device) =>
+    set((state) => {
+      // Avoid duplicates
+      if (state.devices.find((d) => d.id === device.id)) return state;
+      return { devices: [...state.devices, device] };
+    }),
+
   setDevicesLoading: (loading) => set({ devicesLoading: loading }),
   setDevicesError: (error) => set({ devicesError: error }),
   setDemoMode: (demo) => set({ demoMode: demo }),
@@ -204,6 +224,27 @@ export const useAppStore = create<FullStore>((set, get) => ({
   getRegisterValue: (deviceId, addr) => {
     const state = get();
     return state.registerValues[deviceId]?.[addr] ?? 0;
+  },
+
+  setRegisterError: (deviceId, addr, error) =>
+    set((state) => {
+      const deviceErrors = { ...(state.registerErrors[deviceId] || {}) };
+      if (error === null) {
+        delete deviceErrors[addr];
+      } else {
+        deviceErrors[addr] = error;
+      }
+      return {
+        registerErrors: {
+          ...state.registerErrors,
+          [deviceId]: deviceErrors,
+        },
+      };
+    }),
+
+  getRegisterError: (deviceId, addr) => {
+    const state = get();
+    return state.registerErrors[deviceId]?.[addr] ?? null;
   },
 
   setProperties: (properties) => set({ properties }),
