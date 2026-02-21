@@ -20,7 +20,7 @@ import {
   generateIniContent,
   sleep,
 } from "@/lib/bitfield";
-import type { DeviceInfo, Register } from "@/types";
+import type { DeviceInfo, Register, Page } from "@/types";
 import {
   Save,
   Upload,
@@ -34,6 +34,25 @@ import {
   Trash2,
 } from "lucide-react";
 import { toast } from "sonner";
+
+// ─── Execute pageSetup writes before reading a page ──────────────────────────
+// Confirmed backend protocol (commit 7a1ec18):
+//   pageSetup is an optional array on Page: { addr, value }[]
+//   Pack: ((addr << device.dataWidth) | value) | device.wrMask
+//   Send each as a "set" message before reading any register on the page.
+
+async function executePageSetup(
+  page: Page,
+  device: DeviceInfo,
+  sendSet: (path: string, value: string) => Promise<void>
+): Promise<void> {
+  if (!page.pageSetup?.length) return;
+  for (const { addr, value } of page.pageSetup) {
+    const packed = (((addr << device.dataWidth) | value) | device.wrMask) >>> 0;
+    const hexStr = packed.toString(16).padStart(16, "0");
+    await sendSet(device.busPath, hexStr);
+  }
+}
 
 // ─── Derive chip name from busPath ────────────────────────────────────────────
 
@@ -94,7 +113,7 @@ export function RegisterEditor() {
     wsConnected,
   } = useAppStore();
 
-  const { sendSetGet, sendSet, sendLs } = useWebSocket();
+  const { send, sendSet, sendSetGet, sendLs } = useWebSocket();
 
   // Search/filter state
   const [searchQuery, setSearchQuery] = useState("");
@@ -167,6 +186,16 @@ export function RegisterEditor() {
     let errorCount = 0;
 
     try {
+      // ── pageSetup: write MAC or other preamble registers before reading ──
+      if (currentPage.pageSetup?.length) {
+        try {
+          await executePageSetup(currentPage, device, sendSet);
+        } catch (err) {
+          toast.error(`Page setup failed: ${err}`);
+          return;
+        }
+      }
+
       const regsToRead = searchQuery ? filteredRegisters : currentPage.registers;
       for (const reg of regsToRead) {
         try {
@@ -205,6 +234,7 @@ export function RegisterEditor() {
     filteredRegisters,
     searchQuery,
     device,
+    sendSet,
     sendSetGet,
     setRegisterValue,
     setRegisterError,
@@ -442,40 +472,56 @@ export function RegisterEditor() {
       {/* Page tabs + search bar */}
       <div className="flex items-center gap-0 px-4 border-b border-border/60 bg-white/40 shrink-0 overflow-x-auto">
         {/* Page tabs */}
-        {schema.pages.map((page, idx) => (
-          <button
-            key={page.name}
-            onClick={() => setSelectedPageIndex(idx)}
-            className="px-3 py-2 text-xs font-medium whitespace-nowrap transition-colors relative"
-            style={{
-              color:
-                selectedPageIndex === idx
-                  ? "oklch(0.54 0.19 240)"
-                  : "oklch(0.52 0.03 230)",
-              borderBottom:
-                selectedPageIndex === idx
-                  ? "2px solid oklch(0.54 0.19 240)"
-                  : "2px solid transparent",
-            }}
-          >
-            {page.name}
-            <span
-              className="ml-1.5 text-xs rounded-full px-1.5 py-0.5"
+        {schema.pages.map((page, idx) => {
+          const hasSetup = !!(page.pageSetup?.length);
+          const setupTooltip = hasSetup
+            ? `Pre-read setup: ${page.pageSetup!.map(s => `0x${s.addr.toString(16).toUpperCase()}=0x${s.value.toString(16).toUpperCase()}`).join(", ")}`
+            : undefined;
+          return (
+            <button
+              key={page.name}
+              onClick={() => setSelectedPageIndex(idx)}
+              className="px-3 py-2 text-xs font-medium whitespace-nowrap transition-colors relative"
+              title={setupTooltip}
               style={{
-                background:
-                  selectedPageIndex === idx
-                    ? "oklch(0.90 0.025 220)"
-                    : "oklch(0.94 0.008 220)",
                 color:
                   selectedPageIndex === idx
                     ? "oklch(0.54 0.19 240)"
                     : "oklch(0.52 0.03 230)",
+                borderBottom:
+                  selectedPageIndex === idx
+                    ? "2px solid oklch(0.54 0.19 240)"
+                    : "2px solid transparent",
               }}
             >
-              {page.registers.length}
-            </span>
-          </button>
-        ))}
+              <span className="flex items-center gap-1">
+                {page.name}
+                {hasSetup && (
+                  <span
+                    className="inline-block w-1.5 h-1.5 rounded-full"
+                    style={{ background: "oklch(0.65 0.18 145)" }}
+                    title={setupTooltip}
+                  />
+                )}
+              </span>
+              <span
+                className="ml-1.5 text-xs rounded-full px-1.5 py-0.5"
+                style={{
+                  background:
+                    selectedPageIndex === idx
+                      ? "oklch(0.90 0.025 220)"
+                      : "oklch(0.94 0.008 220)",
+                  color:
+                    selectedPageIndex === idx
+                      ? "oklch(0.54 0.19 240)"
+                      : "oklch(0.52 0.03 230)",
+                }}
+              >
+                {page.registers.length}
+              </span>
+            </button>
+          );
+        })}
 
         {/* Spacer */}
         <div className="flex-1" />

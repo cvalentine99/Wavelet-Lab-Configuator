@@ -26,6 +26,7 @@ export interface RegisterSchema {
 export interface Page {
   name: string;                  // e.g. "AFE", "CGEN", "Top"
   registers: Register[];
+  pageSetup?: { addr: number; value: number }[] | null;  // pre-read setup writes (e.g. MAC channel select)
 }
 
 export interface Register {
