@@ -1,0 +1,231 @@
+@import "tailwindcss";
+@import "tw-animate-css";
+
+@custom-variant dark (&:is(.dark *));
+
+/* ─── Signal Lab Design System ──────────────────────────────
+   IBM Plex Sans (UI) + JetBrains Mono (data values)
+   Light blue-tinted background, deep slate sidebar, cyan accents
+   ─────────────────────────────────────────────────────────── */
+
+@theme inline {
+  --radius-sm: calc(var(--radius) - 4px);
+  --radius-md: calc(var(--radius) - 2px);
+  --radius-lg: var(--radius);
+  --radius-xl: calc(var(--radius) + 4px);
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-card: var(--card);
+  --color-card-foreground: var(--card-foreground);
+  --color-popover: var(--popover);
+  --color-popover-foreground: var(--popover-foreground);
+  --color-primary: var(--primary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-secondary: var(--secondary);
+  --color-secondary-foreground: var(--secondary-foreground);
+  --color-muted: var(--muted);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-accent: var(--accent);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-destructive: var(--destructive);
+  --color-destructive-foreground: var(--destructive-foreground);
+  --color-border: var(--border);
+  --color-input: var(--input);
+  --color-ring: var(--ring);
+  --color-sidebar: var(--sidebar);
+  --color-sidebar-foreground: var(--sidebar-foreground);
+  --color-sidebar-primary: var(--sidebar-primary);
+  --color-sidebar-primary-foreground: var(--sidebar-primary-foreground);
+  --color-sidebar-accent: var(--sidebar-accent);
+  --color-sidebar-accent-foreground: var(--sidebar-accent-foreground);
+  --color-sidebar-border: var(--sidebar-border);
+  --color-sidebar-ring: var(--sidebar-ring);
+}
+
+:root {
+  --radius: 0.375rem;
+
+  /* Signal Lab Light Theme */
+  --background: oklch(0.978 0.006 220);        /* #F0F9FF sky-50 tint */
+  --foreground: oklch(0.18 0.02 240);           /* deep slate */
+  --card: oklch(1 0 0);                          /* white */
+  --card-foreground: oklch(0.18 0.02 240);
+  --popover: oklch(1 0 0);
+  --popover-foreground: oklch(0.18 0.02 240);
+  --primary: oklch(0.54 0.19 240);              /* sky-600 #0284C7 */
+  --primary-foreground: oklch(0.98 0.005 220);
+  --secondary: oklch(0.94 0.012 220);           /* sky-100 */
+  --secondary-foreground: oklch(0.25 0.04 240);
+  --muted: oklch(0.94 0.008 220);
+  --muted-foreground: oklch(0.52 0.03 230);
+  --accent: oklch(0.90 0.025 220);              /* sky-200 */
+  --accent-foreground: oklch(0.22 0.04 240);
+  --destructive: oklch(0.577 0.245 27.325);
+  --destructive-foreground: oklch(0.985 0 0);
+  --border: oklch(0.88 0.015 220);              /* sky-200 */
+  --input: oklch(0.88 0.015 220);
+  --ring: oklch(0.54 0.19 240);
+
+  /* Sidebar — deep slate */
+  --sidebar: oklch(0.155 0.025 255);            /* #0F172A slate-900 */
+  --sidebar-foreground: oklch(0.88 0.01 220);
+  --sidebar-primary: oklch(0.65 0.18 205);      /* cyan-400 */
+  --sidebar-primary-foreground: oklch(0.12 0.02 255);
+  --sidebar-accent: oklch(0.22 0.03 255);       /* slate-800 */
+  --sidebar-accent-foreground: oklch(0.92 0.01 220);
+  --sidebar-border: oklch(0.25 0.025 255);
+  --sidebar-ring: oklch(0.65 0.18 205);
+}
+
+@layer base {
+  * {
+    @apply border-border outline-ring/50;
+  }
+  body {
+    @apply bg-background text-foreground;
+    font-family: 'IBM Plex Sans', system-ui, -apple-system, sans-serif;
+  }
+  button:not(:disabled),
+  [role="button"]:not([aria-disabled="true"]),
+  [type="button"]:not(:disabled),
+  [type="submit"]:not(:disabled),
+  [type="reset"]:not(:disabled),
+  a[href],
+  select:not(:disabled),
+  input[type="checkbox"]:not(:disabled),
+  input[type="radio"]:not(:disabled) {
+    @apply cursor-pointer;
+  }
+}
+
+@layer components {
+  .container {
+    width: 100%;
+    margin-left: auto;
+    margin-right: auto;
+    padding-left: 1rem;
+    padding-right: 1rem;
+  }
+
+  .flex {
+    min-height: 0;
+    min-width: 0;
+  }
+
+  @media (min-width: 640px) {
+    .container {
+      padding-left: 1.5rem;
+      padding-right: 1.5rem;
+    }
+  }
+
+  @media (min-width: 1024px) {
+    .container {
+      padding-left: 2rem;
+      padding-right: 2rem;
+    }
+  }
+
+  /* LCD-style hex display */
+  .lcd-display {
+    background: #060d14;
+    color: #4ade80;
+    font-family: 'JetBrains Mono', 'Fira Code', monospace;
+    font-size: 0.8125rem;
+    padding: 0.25rem 0.5rem;
+    border-radius: 3px;
+    border: 1px solid #1e3a4a;
+    letter-spacing: 0.05em;
+    min-width: 5rem;
+    text-align: right;
+    display: inline-block;
+  }
+
+  /* Monospace data font */
+  .font-mono-data {
+    font-family: 'JetBrains Mono', 'Fira Code', 'Cascadia Code', monospace;
+  }
+
+  /* Bus type badges */
+  .badge-spi {
+    @apply text-xs px-1.5 py-0.5 rounded font-medium;
+    background: oklch(0.25 0.08 205);
+    color: oklch(0.75 0.18 205);
+    border: 1px solid oklch(0.35 0.1 205);
+  }
+  .badge-i2c {
+    @apply text-xs px-1.5 py-0.5 rounded font-medium;
+    background: oklch(0.28 0.06 50);
+    color: oklch(0.78 0.14 50);
+    border: 1px solid oklch(0.38 0.08 50);
+  }
+  .badge-virtual {
+    @apply text-xs px-1.5 py-0.5 rounded font-medium;
+    background: oklch(0.25 0.02 255);
+    color: oklch(0.65 0.04 255);
+    border: 1px solid oklch(0.35 0.03 255);
+  }
+
+  /* Status badges */
+  .status-ok {
+    @apply text-xs px-2 py-0.5 rounded font-medium;
+    background: oklch(0.92 0.08 145);
+    color: oklch(0.38 0.14 145);
+  }
+  .status-error {
+    @apply text-xs px-2 py-0.5 rounded font-medium;
+    background: oklch(0.92 0.08 25);
+    color: oklch(0.45 0.18 25);
+  }
+  .status-loading {
+    @apply text-xs px-2 py-0.5 rounded font-medium;
+    background: oklch(0.92 0.06 80);
+    color: oklch(0.45 0.12 80);
+  }
+  .status-idle {
+    @apply text-xs px-2 py-0.5 rounded font-medium;
+    background: oklch(0.92 0.005 255);
+    color: oklch(0.52 0.02 255);
+  }
+
+  /* Register table row */
+  .reg-row {
+    @apply border-b border-border/60 hover:bg-sky-50/50 transition-colors;
+  }
+
+  /* Field control */
+  .field-select {
+    @apply text-xs rounded border border-border bg-white text-foreground px-2 py-1;
+    font-family: 'IBM Plex Sans', sans-serif;
+    min-width: 6rem;
+  }
+  .field-select:focus {
+    @apply outline-none ring-1 ring-primary;
+  }
+
+  .field-spinbox {
+    @apply text-xs rounded border border-border bg-white text-foreground px-2 py-1;
+    font-family: 'JetBrains Mono', monospace;
+    width: 5rem;
+  }
+  .field-spinbox:focus {
+    @apply outline-none ring-1 ring-primary;
+  }
+
+  /* Connection status pulse */
+  @keyframes pulse-dot {
+    0%, 100% { opacity: 1; }
+    50% { opacity: 0.4; }
+  }
+  .pulse-connected {
+    animation: pulse-dot 2s ease-in-out infinite;
+  }
+
+  /* Sensor chart container */
+  .uplot-container {
+    @apply w-full;
+  }
+  .uplot-container .u-wrap {
+    width: 100% !important;
+  }
+}
