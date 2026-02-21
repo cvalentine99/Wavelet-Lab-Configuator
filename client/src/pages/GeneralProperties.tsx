@@ -2,7 +2,7 @@
 // Signal Lab Design System | GET/SET interface for /dm/* parameters
 // IBM Plex Sans | Status badges (OK/FAIL/loading/idle)
 
-import { useState, useCallback } from "react";
+import React, { useState, useCallback } from "react";
 import { useAppStore } from "@/store/useAppStore";
 import { useWebSocket } from "@/hooks/useWebSocket";
 import { parseInputValue, numberToHexString } from "@/lib/bitfield";
@@ -280,7 +280,7 @@ export function GeneralProperties() {
           </thead>
           <tbody>
             {Object.entries(groups).map(([groupKey, groupProps]) => (
-              <>
+              <React.Fragment key={groupKey}>
                 {/* Group header row */}
                 <tr
                   key={`group-${groupKey}`}
@@ -310,7 +310,7 @@ export function GeneralProperties() {
                   groupProps.map((prop: import("@/types").DeviceProperty) => (
                     <PropertyRow key={prop.path} {...prop} />
                   ))}
-              </>
+              </React.Fragment>
             ))}
           </tbody>
         </table>

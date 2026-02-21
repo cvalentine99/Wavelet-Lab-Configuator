@@ -121,6 +121,15 @@ export type WsServerMessage =
 
 export type SelectedView = "device" | "general" | "sensors";
 
+// ─── Channel Selection ───────────────────────────────────────────────────────
+// Controls which LMS7002M channel is active for register reads/writes.
+// Maps to MAC register (0x0020) value written via pageSetup override:
+//   A    → 0x0001  (channel A only)
+//   B    → 0x0002  (channel B only)
+//   Both → 0x0003  (both channels simultaneously — shared config)
+
+export type ChannelSelect = "A" | "B" | "Both";
+
 // ─── App Store ──────────────────────────────────────────────────────────────
 
 export interface AppStore {
@@ -151,6 +160,11 @@ export interface AppStore {
 
   // UI flags
   ignoreUpdates: boolean;
+
+  // Channel selection (LMS7002M MAC register override)
+  // Only applies to devices whose pages have pageSetup entries.
+  channelSelect: ChannelSelect;
+  setChannelSelect: (ch: ChannelSelect) => void;
 }
 
 // ─── Demo / Mock Data ───────────────────────────────────────────────────────

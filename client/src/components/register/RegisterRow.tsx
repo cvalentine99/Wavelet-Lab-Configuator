@@ -4,7 +4,7 @@
 // Error badge: shows ENOENT/EIO/errno when register read/write fails
 
 import { useAppStore } from "@/store/useAppStore";
-import type { Register, DeviceInfo } from "@/types";
+import type { Register, DeviceInfo, Page } from "@/types";
 import { formatRegisterHex, toHex } from "@/lib/bitfield";
 import { FieldControl } from "./FieldControl";
 import { AlertTriangle } from "lucide-react";
@@ -12,9 +12,10 @@ import { AlertTriangle } from "lucide-react";
 interface RegisterRowProps {
   register: Register;
   device: DeviceInfo;
+  page: Page;
 }
 
-export function RegisterRow({ register, device }: RegisterRowProps) {
+export function RegisterRow({ register, device, page }: RegisterRowProps) {
   const { getRegisterValue, getRegisterError } = useAppStore();
   const combinedValue = getRegisterValue(device.id, register.addrLow);
   const regError = getRegisterError(device.id, register.addrLow);
@@ -100,13 +101,9 @@ export function RegisterRow({ register, device }: RegisterRowProps) {
               <FieldControl
                 key={field.name}
                 field={field}
-                deviceId={device.id}
+                device={device}
                 addr={register.addrLow}
-                busPath={device.busPath}
-                dataWidth={device.dataWidth}
-                wrMask={device.wrMask}
-                rdMask={device.rdMask}
-                addrWidth={device.addrWidth}
+                page={page}
               />
             ))}
           </div>

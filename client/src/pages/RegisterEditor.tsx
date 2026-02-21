@@ -41,14 +41,25 @@ import { toast } from "sonner";
 //   Pack: ((addr << device.dataWidth) | value) | device.wrMask
 //   Send each as a "set" message before reading any register on the page.
 
+const CHANNEL_VALUE: Record<string, number> = {
+  A: 0x0001,
+  B: 0x0002,
+  Both: 0x0003,
+};
+
 async function executePageSetup(
   page: Page,
   device: DeviceInfo,
+  channelSelect: string,
   sendSet: (path: string, value: string) => Promise<void>
 ): Promise<void> {
   if (!page.pageSetup?.length) return;
-  for (const { addr, value } of page.pageSetup) {
-    const packed = (((addr << device.dataWidth) | value) | device.wrMask) >>> 0;
+  for (const entry of page.pageSetup) {
+    const isChannelReg = entry.addr === 0x0020;
+    const value = isChannelReg
+      ? (CHANNEL_VALUE[channelSelect] ?? entry.value)
+      : entry.value;
+    const packed = (((entry.addr << device.dataWidth) | value) | device.wrMask) >>> 0;
     const hexStr = packed.toString(16).padStart(16, "0");
     await sendSet(device.busPath, hexStr);
   }
@@ -111,6 +122,8 @@ export function RegisterEditor() {
     setIgnoreUpdates,
     addDevice,
     wsConnected,
+    channelSelect,
+    setChannelSelect,
   } = useAppStore();
 
   const { send, sendSet, sendSetGet, sendLs } = useWebSocket();
@@ -189,7 +202,7 @@ export function RegisterEditor() {
       // ── pageSetup: write MAC or other preamble registers before reading ──
       if (currentPage.pageSetup?.length) {
         try {
-          await executePageSetup(currentPage, device, sendSet);
+          await executePageSetup(currentPage, device, channelSelect, sendSet);
         } catch (err) {
           toast.error(`Page setup failed: ${err}`);
           return;
@@ -239,6 +252,7 @@ export function RegisterEditor() {
     setRegisterValue,
     setRegisterError,
     setIgnoreUpdates,
+    channelSelect,
   ]);
 
   // ─── Multi-instance LS discovery ─────────────────────────────────────────
@@ -423,6 +437,28 @@ export function RegisterEditor() {
           </button>
         )}
 
+        {/* Channel selector — overrides pageSetup MAC value at runtime */}
+        <div className="flex items-center gap-0.5 border border-border rounded overflow-hidden">
+          {(["A", "B", "Both"] as const).map((ch) => (
+            <button
+              key={ch}
+              onClick={() => setChannelSelect(ch)}
+              className="px-2 py-1 text-xs font-medium transition-colors"
+              style={{
+                background: channelSelect === ch
+                  ? "oklch(0.54 0.19 240)"
+                  : "oklch(1 0 0)",
+                color: channelSelect === ch
+                  ? "oklch(0.98 0 0)"
+                  : "oklch(0.45 0.03 230)",
+              }}
+              title={`Channel ${ch}: MAC=0x${ch === "A" ? "0001" : ch === "B" ? "0002" : "0003"}`}
+            >
+              {ch}
+            </button>
+          ))}
+        </div>
+
         <div className="flex-1" />
 
         {!wsConnected && (
@@ -595,6 +631,7 @@ export function RegisterEditor() {
                   key={reg.addrLow}
                   register={reg}
                   device={device}
+                  page={currentPage}
                 />
               ))}
             </tbody>

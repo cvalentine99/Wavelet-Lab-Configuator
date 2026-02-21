@@ -10,6 +10,7 @@
 import { create } from "zustand";
 import type {
   AppStore,
+  ChannelSelect,
   DeviceInfo,
   DeviceProperty,
   RegisterSchema,
@@ -148,7 +149,10 @@ type FullStore = AppStore & AppActions & {
 export const useAppStore = create<FullStore>((set, get) => ({
   // ─── Initial State ──────────────────────────────────────────────────────
   wsConnected: false,
-  wsUrl: localStorage.getItem("usdr_ws_url") || "ws://localhost:8000/ws/pipe",
+  wsUrl: (() => {
+    try { return localStorage.getItem("usdr_ws_url") || "ws://localhost:8000/ws/pipe"; }
+    catch { return "ws://localhost:8000/ws/pipe"; }
+  })(),
 
   selectedView: "general",
   selectedDeviceId: null,
@@ -175,6 +179,9 @@ export const useAppStore = create<FullStore>((set, get) => ({
   sensorPolling: false,
 
   ignoreUpdates: false,
+
+  // Channel selection: A=0x0001, B=0x0002, Both=0x0003 (MAC register override)
+  channelSelect: "A" as ChannelSelect,
 
   // ─── Actions ────────────────────────────────────────────────────────────
 
@@ -324,4 +331,6 @@ export const useAppStore = create<FullStore>((set, get) => ({
   clearSensorData: () => set({ sensorData: {} }),
 
   setIgnoreUpdates: (ignore) => set({ ignoreUpdates: ignore }),
+
+  setChannelSelect: (ch) => set({ channelSelect: ch }),
 }));

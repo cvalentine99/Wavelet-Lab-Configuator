@@ -140,22 +140,24 @@ export function splitUnits(
  *   packed = (0x0082 << 16) | 0x00AB = 0x008200AB
  *   packed |= 0x80000000 = 0x808200AB
  *   → "00000000808200ab"
+ *
+ * Uses BigInt to avoid IEEE 754 precision loss and signed 32-bit coercion
+ * that would corrupt values when wrMask or address bits exceed 31 bits.
  */
 export function packWriteValue(
   device: DeviceInfo,
   addr: number,
   data: number
 ): string {
-  const addrMask = (1 << device.addrWidth) - 1;
-  const dataMask = (1 << device.dataWidth) - 1;
+  const addrMask = (1n << BigInt(device.addrWidth)) - 1n;
+  const dataMask = (1n << BigInt(device.dataWidth)) - 1n;
 
-  let packed = ((addr & addrMask) << device.dataWidth) | (data & dataMask);
-  packed = (packed | device.wrMask) >>> 0;
+  const packed =
+    ((BigInt(addr) & addrMask) << BigInt(device.dataWidth))
+    | (BigInt(data) & dataMask)
+    | BigInt(device.wrMask >>> 0); // >>> 0 converts signed int to unsigned before BigInt
 
-  // Format as 16 hex chars (64-bit zero-padded)
-  const hi = Math.floor(packed / 0x100000000);
-  const lo = packed >>> 0;
-  return hi.toString(16).padStart(8, "0") + lo.toString(16).padStart(8, "0");
+  return packed.toString(16).padStart(16, "0");
 }
 
 /**
@@ -166,21 +168,27 @@ export function packWriteValue(
  *   packed = (0x0082 << 16) | 0xFFFF = 0x0082FFFF
  *   packed &= ~0x80000000 = 0x0082FFFF (rd_mask clears wr bit)
  *   → "000000000082ffff"
+ *
+ * Uses BigInt to avoid IEEE 754 precision loss and signed 32-bit coercion.
+ * rdMask=0 is treated as "no read mask needed" (confirmed by backend).
  */
 export function packReadValue(device: DeviceInfo, addr: number): string {
-  const addrMask = (1 << device.addrWidth) - 1;
-  const dataMask = (1 << device.dataWidth) - 1;
+  const addrMask = (1n << BigInt(device.addrWidth)) - 1n;
+  const dataMask = (1n << BigInt(device.dataWidth)) - 1n;
+  const wrMaskBig = BigInt(device.wrMask >>> 0);
+  const rdMaskBig = BigInt(device.rdMask >>> 0);
 
-  let packed = ((addr & addrMask) << device.dataWidth) | dataMask;
-  // Clear write mask, set read mask
-  packed = (packed & ~device.wrMask) >>> 0;
-  if (device.rdMask) {
-    packed = (packed | device.rdMask) >>> 0;
+  let packed =
+    ((BigInt(addr) & addrMask) << BigInt(device.dataWidth))
+    | dataMask;
+
+  // Clear write bit, optionally set read bit
+  packed = packed & ~wrMaskBig;
+  if (rdMaskBig !== 0n) {
+    packed = packed | rdMaskBig;
   }
 
-  const hi = Math.floor(packed / 0x100000000);
-  const lo = packed >>> 0;
-  return hi.toString(16).padStart(8, "0") + lo.toString(16).padStart(8, "0");
+  return packed.toString(16).padStart(16, "0");
 }
 
 /**

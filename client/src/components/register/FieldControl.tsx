@@ -1,61 +1,80 @@
 // ─── FieldControl — uSDR Web Control Panel ──────────────────────────────────
 // Signal Lab Design System | Register field controls
 // FieldDropdown (enum), FieldCheckbox (single bit), FieldSpinbox (numeric)
+//
+// CRITICAL: executePageSetup() is called before EVERY field write.
+// MAC register (0x0020) on LMS7002M is NOT persistent — any other client
+// (CLI, calibration, sensor polling) can change MAC between operations.
+// Channel A=0x0001, B=0x0002, Both=0x0003 (runtime override from toolbar).
 
 import { useAppStore } from "@/store/useAppStore";
-import type { Field } from "@/types";
-import { extractField, insertField } from "@/lib/bitfield";
+import type { Field, DeviceInfo, Page } from "@/types";
+import { extractField, insertField, packWriteValue } from "@/lib/bitfield";
 import { useWebSocket } from "@/hooks/useWebSocket";
-import { packWriteValue } from "@/lib/bitfield";
 
 interface FieldControlProps {
   field: Field;
-  deviceId: string;
+  device: DeviceInfo;
   addr: number;
-  busPath: string;
-  dataWidth: number;
-  wrMask: number;
-  rdMask: number;
-  addrWidth: number;
+  page: Page;
 }
 
-export function FieldControl({
-  field,
-  deviceId,
-  addr,
-  busPath,
-  dataWidth,
-  wrMask,
-  rdMask,
-  addrWidth,
-}: FieldControlProps) {
-  const { getRegisterValue, setRegisterValue, ignoreUpdates, wsConnected } =
+// ─── Channel value map ────────────────────────────────────────────────────────
+
+const CHANNEL_VALUE: Record<string, number> = {
+  A: 0x0001,
+  B: 0x0002,
+  Both: 0x0003,
+};
+
+// ─── Execute pageSetup with channel override ──────────────────────────────────
+// Packing formula (confirmed backend commit 7a1ec18):
+//   packed = ((addr << dataWidth) | value) | wrMask
+// The channelSelect store value overrides the YAML default for MAC-gated pages.
+
+async function executePageSetup(
+  page: Page,
+  device: DeviceInfo,
+  channelSelect: string,
+  sendSet: (path: string, value: string) => Promise<void>
+): Promise<void> {
+  if (!page.pageSetup?.length) return;
+  for (const entry of page.pageSetup) {
+    // Override value if this is a channel-select register (addr 0x0020 for LMS7002M)
+    const isChannelReg = entry.addr === 0x0020;
+    const value = isChannelReg
+      ? (CHANNEL_VALUE[channelSelect] ?? entry.value)
+      : entry.value;
+    const packed =
+      (((entry.addr << device.dataWidth) | value) | device.wrMask) >>> 0;
+    const hexStr = packed.toString(16).padStart(16, "0");
+    await sendSet(device.busPath, hexStr);
+  }
+}
+
+export function FieldControl({ field, device, addr, page }: FieldControlProps) {
+  const { getRegisterValue, setRegisterValue, ignoreUpdates, wsConnected, channelSelect } =
     useAppStore();
   const { sendSet } = useWebSocket();
 
-  const combinedValue = getRegisterValue(deviceId, addr);
+  const combinedValue = getRegisterValue(device.id, addr);
   const fieldValue = extractField(field, combinedValue);
 
   const handleChange = (newFieldValue: number) => {
     if (ignoreUpdates) return;
 
     const newCombined = insertField(field, combinedValue, newFieldValue);
-    setRegisterValue(deviceId, addr, newCombined);
+    setRegisterValue(device.id, addr, newCombined);
 
     if (wsConnected) {
-      const device = {
-        id: deviceId,
-        name: "",
-        desc: "",
-        busType: "spi" as const,
-        busPath,
-        addrWidth,
-        dataWidth,
-        wrMask,
-        rdMask,
-      };
-      const hexValue = packWriteValue(device, addr, newCombined);
-      sendSet(busPath, hexValue).catch(console.error);
+      // Execute pageSetup (e.g. MAC pre-select) before every field write.
+      // This guards against MAC being changed by other clients between operations.
+      executePageSetup(page, device, channelSelect, sendSet)
+        .then(() => {
+          const hexValue = packWriteValue(device, addr, newCombined);
+          return sendSet(device.busPath, hexValue);
+        })
+        .catch(console.error);
     }
   };
 
