@@ -3,12 +3,14 @@
 // Toolbar (Save/Load INI) | Page tabs | Register table with field controls
 //
 // Features:
-//   - LS-based multi-instance discovery: scans /debug/hw/<chip>/* to find all instances
+//   - Register search/filter: filter by name, address, or field name
+//   - LS-based multi-instance discovery: scans /debug/hw/<chip>/* for all instances
 //   - Per-register error badges: ENOENT / EIO shown on each row after failed read
 //   - INI import via POST /api/ini/import with 10ms write delay
+//   - Error persistence: registerErrors survive page reload via localStorage
 
-import { useCallback, useEffect } from "react";
-import { useAppStore, fetchSchema, postIniImport, type RegisterError } from "@/store/useAppStore";
+import { useCallback, useEffect, useState, useMemo } from "react";
+import { useAppStore, fetchSchema, postIniImport } from "@/store/useAppStore";
 import { RegisterRow } from "@/components/register/RegisterRow";
 import { useWebSocket } from "@/hooks/useWebSocket";
 import {
@@ -18,7 +20,7 @@ import {
   generateIniContent,
   sleep,
 } from "@/lib/bitfield";
-import type { DeviceInfo } from "@/types";
+import type { DeviceInfo, Register } from "@/types";
 import {
   Save,
   Upload,
@@ -28,25 +30,23 @@ import {
   AlertCircle,
   Loader2,
   Search,
+  X,
+  Trash2,
 } from "lucide-react";
 import { toast } from "sonner";
 
 // ─── Derive chip name from busPath ────────────────────────────────────────────
-// "/debug/hw/lms7002m/0/reg" → "lms7002m"
 
 function chipNameFromPath(busPath: string): string {
   return busPath.split("/")[3] ?? "unknown";
 }
 
 // ─── Build a DeviceInfo stub for a discovered instance ───────────────────────
-// When LS returns "/debug/hw/lms7002m/1/reg", create a DeviceInfo based on the
-// existing instance 0 but with updated id, busPath, and desc.
 
 function buildDiscoveredDevice(
   baseDev: DeviceInfo,
   newPath: string
 ): DeviceInfo {
-  // Extract instance index from path: /debug/hw/lms7002m/1/reg → "1"
   const parts = newPath.split("/");
   const instanceIdx = parts[4] ?? "?";
   return {
@@ -55,6 +55,25 @@ function buildDiscoveredDevice(
     busPath: newPath,
     desc: `${baseDev.desc} (inst ${instanceIdx})`,
   };
+}
+
+// ─── Register filter predicate ────────────────────────────────────────────────
+
+function registerMatchesQuery(reg: Register, query: string): boolean {
+  if (!query) return true;
+  const q = query.toLowerCase();
+  // Match register name
+  if (reg.name.toLowerCase().includes(q)) return true;
+  // Match register description
+  if (reg.desc?.toLowerCase().includes(q)) return true;
+  // Match hex address: "0082", "0x0082"
+  const addrHex = reg.addrLow.toString(16).toLowerCase();
+  if (addrHex.includes(q.replace("0x", ""))) return true;
+  // Match decimal address
+  if (String(reg.addrLow).includes(q)) return true;
+  // Match field names
+  if (reg.fields.some((f) => f.name.toLowerCase().includes(q))) return true;
+  return false;
 }
 
 export function RegisterEditor() {
@@ -67,6 +86,8 @@ export function RegisterEditor() {
     registerValues,
     setRegisterValue,
     setRegisterError,
+    registerErrors,
+    clearRegisterErrors,
     setSchema,
     setIgnoreUpdates,
     addDevice,
@@ -74,6 +95,9 @@ export function RegisterEditor() {
   } = useAppStore();
 
   const { sendSetGet, sendSet, sendLs } = useWebSocket();
+
+  // Search/filter state
+  const [searchQuery, setSearchQuery] = useState("");
 
   const device = devices.find((d) => d.id === selectedDeviceId);
   const schema = selectedDeviceId ? schemas[selectedDeviceId] : null;
@@ -86,6 +110,11 @@ export function RegisterEditor() {
         .catch((err) => toast.error(`Schema load failed: ${err}`));
     }
   }, [selectedDeviceId, schema, setSchema]);
+
+  // Reset search when page changes
+  useEffect(() => {
+    setSearchQuery("");
+  }, [selectedPageIndex, selectedDeviceId]);
 
   if (!device) {
     return (
@@ -115,6 +144,16 @@ export function RegisterEditor() {
 
   const currentPage = schema.pages[selectedPageIndex];
 
+  // ─── Filtered registers ───────────────────────────────────────────────────
+
+  const filteredRegisters = useMemo(
+    () => currentPage.registers.filter((r) => registerMatchesQuery(r, searchQuery)),
+    [currentPage.registers, searchQuery]
+  );
+
+  // Error count for current device
+  const deviceErrorCount = Object.keys(registerErrors[device.id] || {}).length;
+
   // ─── Refresh all registers on current page ────────────────────────────────
 
   const handleRefreshPage = useCallback(async () => {
@@ -128,18 +167,17 @@ export function RegisterEditor() {
     let errorCount = 0;
 
     try {
-      for (const reg of currentPage.registers) {
+      const regsToRead = searchQuery ? filteredRegisters : currentPage.registers;
+      for (const reg of regsToRead) {
         try {
           const readHex = packReadValue(device, reg.addrLow);
           const response = await sendSetGet(device.busPath, readHex);
           const data = unpackResponseData(response, device.dataWidth);
           setRegisterValue(device.id, reg.addrLow, data);
-          // Clear any previous error
           setRegisterError(device.id, reg.addrLow, null);
           successCount++;
         } catch (err) {
           errorCount++;
-          // Parse errno from error message: "ENOENT (errno -2)"
           const errStr = String(err);
           const errnoMatch = errStr.match(/errno\s+(-?\d+)/);
           const msgMatch = errStr.match(/^([A-Z_]+)/);
@@ -154,9 +192,9 @@ export function RegisterEditor() {
       }
 
       if (errorCount === 0) {
-        toast.success(`Refreshed ${currentPage.name} — ${successCount} registers`);
+        toast.success(`Refreshed ${successCount} registers`);
       } else {
-        toast.warning(`Refreshed ${successCount} OK, ${errorCount} errors (see badges)`);
+        toast.warning(`${successCount} OK, ${errorCount} errors (see badges)`);
       }
     } finally {
       setIgnoreUpdates(false);
@@ -164,6 +202,8 @@ export function RegisterEditor() {
   }, [
     wsConnected,
     currentPage,
+    filteredRegisters,
+    searchQuery,
     device,
     sendSetGet,
     setRegisterValue,
@@ -172,9 +212,6 @@ export function RegisterEditor() {
   ]);
 
   // ─── Multi-instance LS discovery ─────────────────────────────────────────
-  // Sends: {"type":"ls","pattern":"/debug/hw/lms7002m/*"}
-  // Receives: {"type":"ls","paths":["/debug/hw/lms7002m/0/reg","/debug/hw/lms7002m/1/reg",...]}
-  // For each path not already in device list, creates a new DeviceInfo and adds it.
 
   const handleDiscoverInstances = useCallback(async () => {
     if (!wsConnected) {
@@ -187,8 +224,6 @@ export function RegisterEditor() {
     try {
       toast.info(`Scanning ${pattern}…`);
       const paths = await sendLs(pattern);
-
-      // Filter to only "reg" paths (skip "cal", "dump" etc.)
       const regPaths = paths.filter((p) => p.endsWith("/reg"));
 
       let newCount = 0;
@@ -201,16 +236,11 @@ export function RegisterEditor() {
           const newDev = buildDiscoveredDevice(device, path);
           addDevice(newDev);
           newCount++;
-          // Try to load schema for new instance (same chip type → same schema)
           fetchSchema(newId)
             .then((s) => setSchema(newId, s))
             .catch(() => {
-              // Fallback: copy schema from current device
               if (schema) {
-                setSchema(newId, {
-                  ...schema,
-                  device: newDev,
-                });
+                setSchema(newId, { ...schema, device: newDev });
               }
             });
         }
@@ -340,12 +370,35 @@ export function RegisterEditor() {
           </span>
         </div>
 
+        {/* Error count badge */}
+        {deviceErrorCount > 0 && (
+          <button
+            onClick={() => {
+              if (window.confirm(`Clear all ${deviceErrorCount} error badges for ${device.name}?`)) {
+                clearRegisterErrors(device.id);
+                toast.success("Error badges cleared");
+              }
+            }}
+            className="flex items-center gap-1 px-2 py-1 rounded text-xs font-medium transition-colors"
+            style={{
+              background: "oklch(0.97 0.03 20)",
+              border: "1px solid oklch(0.85 0.08 20)",
+              color: "oklch(0.52 0.18 20)",
+            }}
+            title={`${deviceErrorCount} registers with errors — click to clear`}
+          >
+            <AlertCircle className="w-3 h-3" />
+            {deviceErrorCount} error{deviceErrorCount !== 1 ? "s" : ""}
+            <Trash2 className="w-3 h-3 ml-0.5 opacity-60" />
+          </button>
+        )}
+
         <div className="flex-1" />
 
         {!wsConnected && (
           <div className="flex items-center gap-1 text-xs text-amber-600 bg-amber-50 px-2 py-1 rounded border border-amber-200">
             <AlertCircle className="w-3 h-3" />
-            <span>Demo mode — not connected</span>
+            <span>Demo mode</span>
           </div>
         )}
 
@@ -372,7 +425,6 @@ export function RegisterEditor() {
         <button
           onClick={handleExportIni}
           className="flex items-center gap-1.5 text-xs px-2.5 py-1.5 rounded border border-border bg-white hover:bg-sky-50 hover:border-sky-300 text-slate-600 hover:text-sky-700 transition-colors"
-          title="Export registers to INI file"
         >
           <Save className="w-3.5 h-3.5" />
           Save INI
@@ -381,15 +433,15 @@ export function RegisterEditor() {
         <button
           onClick={handleImportIni}
           className="flex items-center gap-1.5 text-xs px-2.5 py-1.5 rounded border border-border bg-white hover:bg-sky-50 hover:border-sky-300 text-slate-600 hover:text-sky-700 transition-colors"
-          title="Import registers from INI file"
         >
           <Upload className="w-3.5 h-3.5" />
           Load INI
         </button>
       </div>
 
-      {/* Page tabs */}
+      {/* Page tabs + search bar */}
       <div className="flex items-center gap-0 px-4 border-b border-border/60 bg-white/40 shrink-0 overflow-x-auto">
+        {/* Page tabs */}
         {schema.pages.map((page, idx) => (
           <button
             key={page.name}
@@ -424,37 +476,84 @@ export function RegisterEditor() {
             </span>
           </button>
         ))}
+
+        {/* Spacer */}
+        <div className="flex-1" />
+
+        {/* Search input */}
+        <div className="flex items-center gap-1.5 py-1.5">
+          <div className="relative">
+            <Search className="absolute left-2 top-1/2 -translate-y-1/2 w-3 h-3 text-slate-400 pointer-events-none" />
+            <input
+              type="text"
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              placeholder="Filter registers…"
+              className="pl-6 pr-6 py-1 text-xs rounded border border-border bg-white focus:outline-none focus:ring-1 focus:ring-sky-400 focus:border-sky-400 w-44 text-slate-700 placeholder:text-slate-400"
+            />
+            {searchQuery && (
+              <button
+                onClick={() => setSearchQuery("")}
+                className="absolute right-1.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600"
+              >
+                <X className="w-3 h-3" />
+              </button>
+            )}
+          </div>
+          {searchQuery && (
+            <span className="text-xs text-slate-400 whitespace-nowrap">
+              {filteredRegisters.length} / {currentPage.registers.length}
+            </span>
+          )}
+        </div>
       </div>
 
       {/* Register table */}
       <div className="flex-1 overflow-auto">
-        <table className="w-full border-collapse">
-          <thead className="sticky top-0 z-10">
-            <tr className="bg-slate-50/90 backdrop-blur-sm border-b border-border/60">
-              <th className="px-3 py-2 text-left text-xs font-semibold text-slate-500 uppercase tracking-wide whitespace-nowrap w-24">
-                Address
-              </th>
-              <th className="px-3 py-2 text-left text-xs font-semibold text-slate-500 uppercase tracking-wide whitespace-nowrap w-36">
-                Register
-              </th>
-              <th className="px-3 py-2 text-left text-xs font-semibold text-slate-500 uppercase tracking-wide whitespace-nowrap w-28">
-                Value
-              </th>
-              <th className="px-3 py-2 text-left text-xs font-semibold text-slate-500 uppercase tracking-wide">
-                Fields
-              </th>
-            </tr>
-          </thead>
-          <tbody>
-            {currentPage.registers.map((reg) => (
-              <RegisterRow
-                key={reg.addrLow}
-                register={reg}
-                device={device}
-              />
-            ))}
-          </tbody>
-        </table>
+        {filteredRegisters.length === 0 && searchQuery ? (
+          <div className="flex items-center justify-center py-16 text-slate-400">
+            <div className="text-center">
+              <Search className="w-8 h-8 mx-auto mb-2 opacity-40" />
+              <div className="text-sm">
+                No registers match <span className="font-mono-data text-slate-600">"{searchQuery}"</span>
+              </div>
+              <button
+                onClick={() => setSearchQuery("")}
+                className="mt-2 text-xs text-sky-600 hover:text-sky-700 underline"
+              >
+                Clear filter
+              </button>
+            </div>
+          </div>
+        ) : (
+          <table className="w-full border-collapse">
+            <thead className="sticky top-0 z-10">
+              <tr className="bg-slate-50/90 backdrop-blur-sm border-b border-border/60">
+                <th className="px-3 py-2 text-left text-xs font-semibold text-slate-500 uppercase tracking-wide whitespace-nowrap w-24">
+                  Address
+                </th>
+                <th className="px-3 py-2 text-left text-xs font-semibold text-slate-500 uppercase tracking-wide whitespace-nowrap w-36">
+                  Register
+                </th>
+                <th className="px-3 py-2 text-left text-xs font-semibold text-slate-500 uppercase tracking-wide whitespace-nowrap w-28">
+                  Value
+                </th>
+                <th className="px-3 py-2 text-left text-xs font-semibold text-slate-500 uppercase tracking-wide">
+                  Fields
+                </th>
+              </tr>
+            </thead>
+            <tbody>
+              {filteredRegisters.map((reg) => (
+                <RegisterRow
+                  key={reg.addrLow}
+                  register={reg}
+                  device={device}
+                />
+              ))}
+            </tbody>
+          </table>
+        )}
 
         {currentPage.registers.length === 0 && (
           <div className="flex items-center justify-center py-16 text-slate-400">
@@ -470,13 +569,24 @@ export function RegisterEditor() {
       <div className="px-4 py-1.5 border-t border-border/60 bg-white/40 text-xs text-slate-400 flex items-center gap-4 shrink-0">
         <span>
           <ChevronRight className="w-3 h-3 inline mr-0.5" />
-          {schema.pages[selectedPageIndex].name} page
+          {schema.pages[selectedPageIndex].name}
         </span>
-        <span>{currentPage.registers.length} registers</span>
+        {searchQuery ? (
+          <span className="text-sky-600">
+            {filteredRegisters.length} of {currentPage.registers.length} registers
+          </span>
+        ) : (
+          <span>{currentPage.registers.length} registers</span>
+        )}
         <span>
           {currentPage.registers.reduce((sum, r) => sum + r.fields.length, 0)} fields
         </span>
-        <span className="font-mono-data">{device.busPath}</span>
+        {deviceErrorCount > 0 && (
+          <span style={{ color: "oklch(0.52 0.18 20)" }}>
+            {deviceErrorCount} error{deviceErrorCount !== 1 ? "s" : ""} (persisted)
+          </span>
+        )}
+        <span className="font-mono-data ml-auto">{device.busPath}</span>
       </div>
     </div>
   );

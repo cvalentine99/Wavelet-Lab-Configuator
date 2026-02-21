@@ -2,6 +2,10 @@
 // Signal Lab Design System
 // Critical: ignoreUpdates flag prevents write-back loops during register reads
 // Backend: /api/devices → DeviceInfo[], /api/devices/:id/schema → RegisterSchema
+//
+// Persistence:
+//   registerErrors → localStorage["usdr_register_errors"] (hardware map across sessions)
+//   wsUrl          → localStorage["usdr_ws_url"]
 
 import { create } from "zustand";
 import type {
@@ -21,6 +25,28 @@ import {
 } from "@/types";
 
 const MAX_SENSOR_POINTS = 7200; // 2-hour rolling window at 1s interval
+
+// ─── localStorage helpers ─────────────────────────────────────────────────────
+
+const LS_ERRORS_KEY = "usdr_register_errors";
+
+function loadErrorsFromStorage(): RegisterErrorMap {
+  try {
+    const raw = localStorage.getItem(LS_ERRORS_KEY);
+    if (!raw) return {};
+    return JSON.parse(raw) as RegisterErrorMap;
+  } catch {
+    return {};
+  }
+}
+
+function saveErrorsToStorage(errors: RegisterErrorMap) {
+  try {
+    localStorage.setItem(LS_ERRORS_KEY, JSON.stringify(errors));
+  } catch {
+    // Quota exceeded — silently ignore
+  }
+}
 
 // ─── API helpers ─────────────────────────────────────────────────────────────
 
@@ -87,9 +113,10 @@ interface AppActions {
   setRegisterValue: (deviceId: string, addr: number, value: number) => void;
   getRegisterValue: (deviceId: string, addr: number) => number;
 
-  // Register errors — per-device, per-address
+  // Register errors — per-device, per-address, persisted to localStorage
   setRegisterError: (deviceId: string, addr: number, error: RegisterError | null) => void;
   getRegisterError: (deviceId: string, addr: number) => RegisterError | null;
+  clearRegisterErrors: (deviceId?: string) => void;
 
   // Properties
   setProperties: (properties: DeviceProperty[]) => void;
@@ -139,7 +166,8 @@ export const useAppStore = create<FullStore>((set, get) => ({
   demoMode: true,
 
   registerValues: {},
-  registerErrors: {},
+  // Load persisted error map from localStorage on startup
+  registerErrors: loadErrorsFromStorage(),
   properties: DEMO_PROPERTIES,
 
   sensorPaths: DEMO_SENSOR_PATHS,
@@ -193,10 +221,8 @@ export const useAppStore = create<FullStore>((set, get) => ({
 
   setDevices: (devices) => set({ devices }),
 
-  // Add a single device (used by LS discovery for new instances)
   addDevice: (device) =>
     set((state) => {
-      // Avoid duplicates
       if (state.devices.find((d) => d.id === device.id)) return state;
       return { devices: [...state.devices, device] };
     }),
@@ -234,17 +260,32 @@ export const useAppStore = create<FullStore>((set, get) => ({
       } else {
         deviceErrors[addr] = error;
       }
-      return {
-        registerErrors: {
-          ...state.registerErrors,
-          [deviceId]: deviceErrors,
-        },
+      const newErrors: RegisterErrorMap = {
+        ...state.registerErrors,
+        [deviceId]: deviceErrors,
       };
+      // Persist to localStorage immediately
+      saveErrorsToStorage(newErrors);
+      return { registerErrors: newErrors };
     }),
 
   getRegisterError: (deviceId, addr) => {
     const state = get();
     return state.registerErrors[deviceId]?.[addr] ?? null;
+  },
+
+  clearRegisterErrors: (deviceId) => {
+    set((state) => {
+      let newErrors: RegisterErrorMap;
+      if (deviceId) {
+        newErrors = { ...state.registerErrors };
+        delete newErrors[deviceId];
+      } else {
+        newErrors = {};
+      }
+      saveErrorsToStorage(newErrors);
+      return { registerErrors: newErrors };
+    });
   },
 
   setProperties: (properties) => set({ properties }),

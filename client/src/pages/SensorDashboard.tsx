@@ -90,25 +90,14 @@ export function SensorDashboard() {
     appendSensorData,
   } = useAppStore();
 
-  const { send, sendLs } = useWebSocket();
+  const { send } = useWebSocket();
 
   // Demo mode: generate fake sensor data when not connected
   const demoIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
 
-  // On connect: discover sensor paths via LS
-  useEffect(() => {
-    if (wsConnected) {
-      sendLs("/dm/sensor/*")
-        .then((paths) => {
-          if (paths.length > 0) {
-            useAppStore.getState().setSensorPaths(paths);
-          }
-        })
-        .catch(() => {
-          // Not fatal — keep existing paths
-        });
-    }
-  }, [wsConnected, sendLs]);
+  // Note: sensor LS discovery + auto-subscribe is now handled in useWebSocket
+  // on the "open" event. The Start button here is only needed for demo mode
+  // (when not connected) or to re-subscribe after a manual Stop.
 
   const startPolling = useCallback(() => {
     if (wsConnected) {

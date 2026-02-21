@@ -10,12 +10,21 @@
 // Sensor scaling (confirmed):
 //   /dm/sensor/temp    → raw ÷ 256.0 = Celsius
 //   /dm/sensor/freqpps → raw = Hz directly
+//
+// Auto-subscribe on connect:
+//   1. Send ls /dm/sensor/* to discover actual sensor paths
+//   2. Subscribe to discovered paths at 1000ms interval
+//   3. If ls fails, fall back to default paths
 
 import { useEffect, useRef, useCallback } from "react";
 import ReconnectingWebSocket from "reconnecting-websocket";
 import { useAppStore } from "@/store/useAppStore";
 import type { WsClientMessage, WsServerMessage } from "@/types";
 import { unpackResponseData } from "@/lib/bitfield";
+
+// Default sensor paths if LS discovery fails
+const DEFAULT_SENSOR_PATHS = ["/dm/sensor/temp", "/dm/sensor/freqpps"];
+const SENSOR_INTERVAL_MS = 1000;
 
 // Pending request callbacks: path → { resolve, reject }
 type PendingCallback = {
@@ -53,17 +62,6 @@ function scaleSensorValue(path: string, rawValue: number): number {
     return rawValue / 256.0;
   }
   return rawValue;
-}
-
-// ─── Extract device id + addr from a busPath + pending context ───────────────
-// busPath: "/debug/hw/lms7002m/0/reg"
-// We need to map this back to a deviceId for error tracking.
-// We'll look it up in the store's device list.
-
-function busPathToDeviceId(busPath: string): string | null {
-  const devices = useAppStore.getState().devices;
-  const found = devices.find((d) => d.busPath === busPath);
-  return found?.id ?? null;
 }
 
 // ─── Hook ────────────────────────────────────────────────────────────────────
@@ -151,12 +149,63 @@ export function useWebSocket() {
     wsRef.current = ws;
     _wsInstance = ws;
 
+    // ─── Auto-subscribe sensors on connect ───────────────────────────────────
+    // Step 1: LS /dm/sensor/* to find actual paths
+    // Step 2: Subscribe to all found paths at 1s interval
+    // Fallback: use DEFAULT_SENSOR_PATHS if LS fails or returns empty
+
+    const autoSubscribeSensors = (wsSocket: ReconnectingWebSocket) => {
+      const lsPattern = "/dm/sensor/*";
+      const lsTimeout = setTimeout(() => {
+        pendingLs.delete(lsPattern);
+        // Fallback: subscribe to defaults
+        subscribeToSensorPaths(wsSocket, DEFAULT_SENSOR_PATHS);
+      }, 3000);
+
+      pendingLs.set(lsPattern, {
+        resolve: (paths) => {
+          clearTimeout(lsTimeout);
+          const sensorPaths = paths.length > 0 ? paths : DEFAULT_SENSOR_PATHS;
+          useAppStore.getState().setSensorPaths(sensorPaths);
+          subscribeToSensorPaths(wsSocket, sensorPaths);
+        },
+        reject: () => {
+          clearTimeout(lsTimeout);
+          subscribeToSensorPaths(wsSocket, DEFAULT_SENSOR_PATHS);
+        },
+        timeout: lsTimeout,
+      });
+
+      if (wsSocket.readyState === WebSocket.OPEN) {
+        wsSocket.send(JSON.stringify({ type: "ls", pattern: lsPattern }));
+      }
+    };
+
+    const subscribeToSensorPaths = (
+      wsSocket: ReconnectingWebSocket,
+      paths: string[]
+    ) => {
+      if (wsSocket.readyState === WebSocket.OPEN && paths.length > 0) {
+        wsSocket.send(
+          JSON.stringify({
+            type: "subscribe",
+            paths,
+            intervalMs: SENSOR_INTERVAL_MS,
+          })
+        );
+        useAppStore.getState().setSensorPolling(true);
+      }
+    };
+
     ws.addEventListener("open", () => {
       store.setWsConnected(true);
+      // Auto-subscribe sensors immediately on connect
+      autoSubscribeSensors(ws);
     });
 
     ws.addEventListener("close", () => {
       store.setWsConnected(false);
+      useAppStore.getState().setSensorPolling(false);
       pendingRequests.forEach((cb, path) => {
         clearTimeout(cb.timeout);
         cb.reject(new Error("WebSocket disconnected"));
@@ -187,19 +236,12 @@ export function useWebSocket() {
             break;
 
           case "value": {
-            // Resolve pending request
             const pending = pendingRequests.get(msg.path);
             if (pending) {
               clearTimeout(pending.timeout);
               pendingRequests.delete(msg.path);
               if (msg.ok) {
                 pending.resolve(msg.value);
-                // Clear any previous error for this register path
-                // (busPath → deviceId mapping for register errors)
-                const deviceId = busPathToDeviceId(msg.path);
-                if (deviceId) {
-                  // We don't have addr here from value msg alone — cleared in RegisterRow
-                }
               } else {
                 pending.reject(new Error("Value not ok"));
               }
@@ -249,7 +291,8 @@ export function useWebSocket() {
               pendingLs.delete(msg.pattern);
               lsCb.resolve(msg.paths);
             }
-            if (msg.pattern?.includes("sensor")) {
+            // Also update sensor paths if this was a sensor LS
+            if (msg.pattern?.includes("sensor") && msg.paths.length > 0) {
               store.setSensorPaths(msg.paths);
             }
             break;
