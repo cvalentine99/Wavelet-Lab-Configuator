@@ -1,3 +1,6 @@
+// NOTE: This Express server is a development scaffold only.
+// In production, the FastAPI backend (backend/main.py) serves the frontend.
+// Run: USDR_PIPE_PATH=/path/to/usdr_debug_pipe uvicorn backend.main:app --host 0.0.0.0 --port 8000
 import express from "express";
 import { createServer } from "http";
 import path from "path";

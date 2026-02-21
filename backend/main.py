@@ -61,6 +61,6 @@ async def ws_pipe(ws: WebSocket):
 
 
 # Mount static files for frontend (if build exists)
-frontend_dir = Path(__file__).parent.parent / "frontend" / "dist"
+frontend_dir = Path(__file__).parent.parent / "client" / "dist"
 if frontend_dir.exists():
     app.mount("/", StaticFiles(directory=str(frontend_dir), html=True), name="frontend")
