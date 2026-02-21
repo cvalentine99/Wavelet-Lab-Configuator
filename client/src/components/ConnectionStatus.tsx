@@ -1,10 +1,12 @@
 // ─── ConnectionStatus — uSDR Web Control Panel ──────────────────────────────
 // Signal Lab Design System | Top bar: connected/disconnected indicator
 // IBM Plex Sans | Cyan accent for connected state
+// Confirmed backend: ws://host:8000/ws/pipe | REST: http://host:8000/api/*
 
 import { useState } from "react";
 import { useAppStore } from "@/store/useAppStore";
 import { Wifi, WifiOff, Settings2, Radio } from "lucide-react";
+import { toast } from "sonner";
 
 export function ConnectionStatus() {
   const { wsConnected, wsUrl, setWsUrl } = useAppStore();
@@ -12,12 +14,28 @@ export function ConnectionStatus() {
   const [urlInput, setUrlInput] = useState(wsUrl);
 
   const handleSave = () => {
-    setWsUrl(urlInput);
+    const trimmed = urlInput.trim();
+    if (!trimmed.startsWith("ws://") && !trimmed.startsWith("wss://")) {
+      toast.error("URL must start with ws:// or wss://");
+      return;
+    }
+    // Persist WS URL
+    localStorage.setItem("usdr_ws_url", trimmed);
+    // Derive and persist REST API base from same host
+    try {
+      const u = new URL(trimmed.replace(/^ws/, "http"));
+      const apiBase = `${u.protocol}//${u.hostname}:${u.port || "8000"}`;
+      localStorage.setItem("usdr_api_base", apiBase);
+    } catch {}
+    setWsUrl(trimmed);
     setEditing(false);
+    toast.info(`Reconnecting to ${trimmed}…`);
+    // Reload to re-establish WebSocket with new URL
+    setTimeout(() => window.location.reload(), 200);
   };
 
   return (
-    <div className="h-10 flex items-center justify-between px-4 border-b border-border/60 bg-white/80 backdrop-blur-sm">
+    <div className="h-10 flex items-center justify-between px-4 border-b border-border/60 bg-white/80 backdrop-blur-sm shrink-0">
       {/* Left: Branding */}
       <div className="flex items-center gap-2.5">
         <div className="flex items-center gap-1.5">
@@ -27,7 +45,7 @@ export function ConnectionStatus() {
           </span>
           <span className="text-slate-300 text-xs mx-1">|</span>
           <span className="text-xs text-slate-500 font-medium">
-            xMASS SDR Control
+            uSDR Web Control Panel
           </span>
         </div>
       </div>
@@ -44,14 +62,15 @@ export function ConnectionStatus() {
                 if (e.key === "Enter") handleSave();
                 if (e.key === "Escape") setEditing(false);
               }}
-              className="text-xs font-mono-data border border-border rounded px-2 py-1 w-64 bg-white focus:outline-none focus:ring-1 focus:ring-sky-500"
+              placeholder="ws://localhost:8000/ws/pipe"
+              className="text-xs font-mono-data border border-border rounded px-2 py-1 w-72 bg-white focus:outline-none focus:ring-1 focus:ring-sky-500"
               autoFocus
             />
             <button
               onClick={handleSave}
               className="text-xs px-2 py-1 rounded bg-sky-600 text-white hover:bg-sky-700 transition-colors"
             >
-              Save
+              Connect
             </button>
             <button
               onClick={() => setEditing(false)}
@@ -63,9 +82,9 @@ export function ConnectionStatus() {
         ) : (
           <>
             <button
-              onClick={() => setEditing(true)}
+              onClick={() => { setUrlInput(wsUrl); setEditing(true); }}
               className="flex items-center gap-1.5 text-xs text-slate-400 hover:text-slate-600 transition-colors group"
-              title="Configure WebSocket URL"
+              title="Configure WebSocket URL (ws://host:8000/ws/pipe)"
             >
               <Settings2 className="w-3.5 h-3.5" />
               <span className="font-mono-data hidden sm:block">{wsUrl}</span>

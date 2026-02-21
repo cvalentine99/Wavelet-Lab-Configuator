@@ -1,6 +1,7 @@
 // ─── Zustand App Store — uSDR Web Control Panel ─────────────────────────────
 // Signal Lab Design System
 // Critical: ignoreUpdates flag prevents write-back loops during register reads
+// Backend: /api/devices → DeviceInfo[], /api/devices/:id/schema → RegisterSchema
 
 import { create } from "zustand";
 import type {
@@ -21,6 +22,46 @@ import {
 
 const MAX_SENSOR_POINTS = 7200; // 2-hour rolling window at 1s interval
 
+// ─── API helpers ─────────────────────────────────────────────────────────────
+
+function getApiBase(): string {
+  // Derive REST base from the current page origin
+  // In dev: http://localhost:8000 (backend), in prod: same origin
+  const stored = localStorage.getItem("usdr_api_base");
+  if (stored) return stored;
+  // Default: same host as the WS URL, port 8000
+  return `http://${window.location.hostname}:8000`;
+}
+
+export async function fetchDevices(): Promise<DeviceInfo[]> {
+  const res = await fetch(`${getApiBase()}/api/devices`);
+  if (!res.ok) throw new Error(`GET /api/devices: ${res.status}`);
+  return res.json();
+}
+
+export async function fetchSchema(deviceId: string): Promise<RegisterSchema> {
+  const res = await fetch(`${getApiBase()}/api/devices/${deviceId}/schema`);
+  if (!res.ok) throw new Error(`GET /api/devices/${deviceId}/schema: ${res.status}`);
+  return res.json();
+}
+
+export async function postIniImport(
+  file: File
+): Promise<Record<string, number>> {
+  const form = new FormData();
+  form.append("file", file);
+  const res = await fetch(`${getApiBase()}/api/ini/import`, {
+    method: "POST",
+    body: form,
+  });
+  if (!res.ok) throw new Error(`POST /api/ini/import: ${res.status}`);
+  const json = await res.json();
+  // Backend returns { registers: { "0x0082": 171, ... } }
+  return json.registers ?? json;
+}
+
+// ─── Store actions interface ──────────────────────────────────────────────────
+
 interface AppActions {
   // Connection
   setWsConnected: (connected: boolean) => void;
@@ -31,9 +72,11 @@ interface AppActions {
   setSelectedDeviceId: (id: string | null) => void;
   setSelectedPageIndex: (index: number) => void;
 
-  // Devices
+  // Devices — loaded from /api/devices
   setDevices: (devices: DeviceInfo[]) => void;
   setSchema: (deviceId: string, schema: RegisterSchema) => void;
+  setDevicesLoading: (loading: boolean) => void;
+  setDevicesError: (error: string | null) => void;
 
   // Register values
   setRegisterValue: (deviceId: string, addr: number, value: number) => void;
@@ -51,9 +94,16 @@ interface AppActions {
 
   // UI flags
   setIgnoreUpdates: (ignore: boolean) => void;
+
+  // Demo mode
+  setDemoMode: (demo: boolean) => void;
 }
 
-type FullStore = AppStore & AppActions;
+type FullStore = AppStore & AppActions & {
+  devicesLoading: boolean;
+  devicesError: string | null;
+  demoMode: boolean;
+};
 
 export const useAppStore = create<FullStore>((set, get) => ({
   // ─── Initial State ──────────────────────────────────────────────────────
@@ -64,12 +114,16 @@ export const useAppStore = create<FullStore>((set, get) => ({
   selectedDeviceId: null,
   selectedPageIndex: 0,
 
-  // Pre-load demo data so the UI is usable without a backend
+  // Start with demo data; replaced when backend connects
   devices: DEMO_DEVICES,
   schemas: {
     adf4002b_0: DEMO_SCHEMA_ADF4002B,
     lms7002m_0: DEMO_SCHEMA_LMS7002M,
   },
+
+  devicesLoading: false,
+  devicesError: null,
+  demoMode: true, // true until /api/devices succeeds
 
   registerValues: {},
   properties: DEMO_PROPERTIES,
@@ -82,18 +136,54 @@ export const useAppStore = create<FullStore>((set, get) => ({
 
   // ─── Actions ────────────────────────────────────────────────────────────
 
-  setWsConnected: (connected) => set({ wsConnected: connected }),
+  setWsConnected: (connected) => {
+    set({ wsConnected: connected });
+    // When connected, try to load real devices
+    if (connected) {
+      const state = get();
+      if (state.demoMode) {
+        state.setDevicesLoading(true);
+        fetchDevices()
+          .then((devices) => {
+            get().setDevices(devices);
+            get().setDemoMode(false);
+            get().setDevicesError(null);
+            // Auto-select first device
+            if (devices.length > 0 && !get().selectedDeviceId) {
+              get().setSelectedDeviceId(devices[0].id);
+            }
+          })
+          .catch((err) => {
+            get().setDevicesError(String(err));
+          })
+          .finally(() => {
+            get().setDevicesLoading(false);
+          });
+      }
+    }
+  },
+
   setWsUrl: (url) => set({ wsUrl: url }),
 
   setSelectedView: (view) =>
     set({ selectedView: view, selectedPageIndex: 0 }),
 
-  setSelectedDeviceId: (id) =>
-    set({ selectedDeviceId: id, selectedPageIndex: 0 }),
+  setSelectedDeviceId: (id) => {
+    set({ selectedDeviceId: id, selectedPageIndex: 0 });
+    // Lazy-load schema if not yet loaded
+    if (id && !get().schemas[id]) {
+      fetchSchema(id)
+        .then((schema) => get().setSchema(id, schema))
+        .catch((err) => console.warn(`Schema load failed for ${id}:`, err));
+    }
+  },
 
   setSelectedPageIndex: (index) => set({ selectedPageIndex: index }),
 
   setDevices: (devices) => set({ devices }),
+  setDevicesLoading: (loading) => set({ devicesLoading: loading }),
+  setDevicesError: (error) => set({ devicesError: error }),
+  setDemoMode: (demo) => set({ demoMode: demo }),
 
   setSchema: (deviceId, schema) =>
     set((state) => ({

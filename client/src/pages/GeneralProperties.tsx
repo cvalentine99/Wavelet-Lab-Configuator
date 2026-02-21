@@ -58,8 +58,11 @@ function PropertyRow({
     }
     updateProperty(path, { status: "loading" });
     try {
+      // Backend returns value as 16-char hex string (full 64-bit)
+      // For /dm/* paths the value is a plain integer encoded as hex
       const hexResponse = await sendGet(path);
-      const numValue = parseInt(hexResponse.slice(-16), 16);
+      // Parse as unsigned 32-bit (mask to avoid negative numbers for large values)
+      const numValue = (parseInt(hexResponse.slice(-8), 16) >>> 0);
       updateProperty(path, { status: "ok", value: numValue, error: undefined });
       setInputValue(String(numValue));
     } catch (err) {

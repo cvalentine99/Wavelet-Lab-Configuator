@@ -1,11 +1,20 @@
 // ─── SensorDashboard — uSDR Web Control Panel ───────────────────────────────
 // Signal Lab Design System | Real-time sensor charts with uPlot
-// Rolling 7200-point buffer | 1s polling interval | Color-coded legend
+// Rolling 7200-point buffer | Server-push subscriptions | Color-coded legend
+//
+// Confirmed backend protocol:
+//   Subscribe: {"type":"subscribe","paths":["/dm/sensor/temp","/dm/sensor/freqpps"],"intervalMs":1000}
+//   Push:      {"type":"sensor","data":{"/dm/sensor/temp":8416,"/dm/sensor/freqpps":0}}
+//   Unsubscribe: {"type":"unsubscribe","paths":[...]}
+//
+// Sensor scaling (confirmed from live hardware test):
+//   /dm/sensor/temp    → raw integer ÷ 256.0 = Celsius  (raw 8416 → 32.9°C)
+//   /dm/sensor/freqpps → raw integer = Hz directly (no scaling needed)
 
 import { useEffect, useRef, useCallback } from "react";
 import { useAppStore } from "@/store/useAppStore";
 import { useWebSocket } from "@/hooks/useWebSocket";
-import { Activity, Play, Square, Trash2, TrendingUp } from "lucide-react";
+import { Activity, Play, Square, Trash2, TrendingUp, Wifi, WifiOff } from "lucide-react";
 import { SENSOR_COLORS } from "@/types";
 import { SensorChart } from "@/components/SensorChart";
 
@@ -21,7 +30,22 @@ function SensorLegendItem({
   latestValue: number | undefined;
 }) {
   const shortName = path.split("/").pop() || path;
-  const unit = path.includes("temp") ? "°C" : path.includes("freq") ? "Hz" : "";
+  const isTemp = path.includes("/temp");
+  const isFreq = path.includes("freq");
+  const unit = isTemp ? "°C" : isFreq ? "Hz" : "";
+
+  // Format display value
+  const displayValue = latestValue !== undefined
+    ? isTemp
+      ? latestValue.toFixed(1)
+      : isFreq
+        ? latestValue >= 1e6
+          ? `${(latestValue / 1e6).toFixed(3)}M`
+          : latestValue >= 1e3
+            ? `${(latestValue / 1e3).toFixed(1)}k`
+            : String(Math.round(latestValue))
+        : latestValue.toFixed(2)
+    : undefined;
 
   return (
     <div className="flex items-center gap-2 px-3 py-2 rounded border border-border bg-white/60">
@@ -38,9 +62,9 @@ function SensorLegendItem({
         </div>
       </div>
       <div className="text-right">
-        {latestValue !== undefined ? (
+        {displayValue !== undefined ? (
           <span className="font-mono-data text-sm font-bold text-slate-800">
-            {latestValue.toFixed(path.includes("temp") ? 1 : 0)}
+            {displayValue}
             <span className="text-xs font-normal text-slate-400 ml-0.5">
               {unit}
             </span>
@@ -65,23 +89,42 @@ export function SensorDashboard() {
     wsConnected,
     appendSensorData,
   } = useAppStore();
-  const { send } = useWebSocket();
+
+  const { send, sendLs } = useWebSocket();
 
   // Demo mode: generate fake sensor data when not connected
   const demoIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
 
+  // On connect: discover sensor paths via LS
+  useEffect(() => {
+    if (wsConnected) {
+      sendLs("/dm/sensor/*")
+        .then((paths) => {
+          if (paths.length > 0) {
+            useAppStore.getState().setSensorPaths(paths);
+          }
+        })
+        .catch(() => {
+          // Not fatal — keep existing paths
+        });
+    }
+  }, [wsConnected, sendLs]);
+
   const startPolling = useCallback(() => {
     if (wsConnected) {
+      // Real backend: use server-push subscription
       send({
         type: "subscribe",
         paths: sensorPaths,
         intervalMs: 1000,
       });
     } else {
-      // Demo mode: simulate sensor data
+      // Demo mode: simulate sensor data locally
+      // Simulated temp: 30–40°C with noise (mimics raw ÷ 256 output)
+      // Simulated freqpps: ~10MHz with small drift
       demoIntervalRef.current = setInterval(() => {
         const temp = 32 + Math.random() * 8 + Math.sin(Date.now() / 5000) * 2;
-        const freq = 10000000 + (Math.random() - 0.5) * 100;
+        const freq = 10_000_000 + (Math.random() - 0.5) * 100;
         appendSensorData("/dm/sensor/temp", temp);
         appendSensorData("/dm/sensor/freqpps", freq);
       }, 1000);
@@ -103,19 +146,14 @@ export function SensorDashboard() {
   // Cleanup on unmount
   useEffect(() => {
     return () => {
-      if (sensorPolling) {
-        if (wsConnected) {
-          send({ type: "unsubscribe", paths: sensorPaths });
-        }
-        if (demoIntervalRef.current) {
-          clearInterval(demoIntervalRef.current);
-        }
+      if (demoIntervalRef.current) {
+        clearInterval(demoIntervalRef.current);
       }
     };
   }, []);
 
-  const totalPoints = sensorPaths.reduce(
-    (sum, p) => sum + (sensorData[p]?.length || 0),
+  const totalPoints = (sensorPaths as string[]).reduce(
+    (sum: number, p: string) => sum + (sensorData[p]?.length || 0),
     0
   );
 
@@ -133,14 +171,21 @@ export function SensorDashboard() {
 
         <div className="flex-1" />
 
-        {!wsConnected && (
-          <div className="text-xs text-amber-600 bg-amber-50 px-2 py-1 rounded border border-amber-200">
+        {/* Connection / mode indicator */}
+        {wsConnected ? (
+          <div className="flex items-center gap-1 text-xs text-emerald-700 bg-emerald-50 px-2 py-1 rounded border border-emerald-200">
+            <Wifi className="w-3 h-3" />
+            Live hardware
+          </div>
+        ) : (
+          <div className="flex items-center gap-1 text-xs text-amber-600 bg-amber-50 px-2 py-1 rounded border border-amber-200">
+            <WifiOff className="w-3 h-3" />
             Demo mode — simulated data
           </div>
         )}
 
         <button
-          onClick={clearSensorData}
+          onClick={() => { clearSensorData(); }}
           className="flex items-center gap-1.5 text-xs px-2.5 py-1.5 rounded border border-border bg-white hover:bg-red-50 hover:border-red-200 text-slate-600 hover:text-red-600 transition-colors"
           title="Clear all sensor data"
         >
@@ -194,7 +239,7 @@ export function SensorDashboard() {
             </span>
           </div>
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-2">
-            {sensorPaths.map((path, i) => {
+            {(sensorPaths as string[]).map((path: string, i: number) => {
               const pts = sensorData[path] || [];
               const latest = pts.length > 0 ? pts[pts.length - 1].value : undefined;
               return (
@@ -237,10 +282,10 @@ export function SensorDashboard() {
       <div className="px-4 py-1.5 border-t border-border/60 bg-white/40 text-xs text-slate-400 flex items-center gap-4 shrink-0">
         <span>Interval: 1000ms</span>
         <span>Buffer: 7200 points max</span>
-        <span>Y-axis: raw / 256.0</span>
+        <span>Scaling: temp÷256=°C | freqpps=Hz</span>
         <span>
           {sensorPolling ? (
-            <span className="text-emerald-600">● Polling active</span>
+            <span className="text-emerald-600">● {wsConnected ? "Server-push active" : "Demo polling active"}</span>
           ) : (
             <span>○ Polling stopped</span>
           )}

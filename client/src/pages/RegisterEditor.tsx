@@ -1,9 +1,19 @@
 // ─── RegisterEditor — uSDR Web Control Panel ────────────────────────────────
 // Signal Lab Design System | Main register editing interface
 // Toolbar (Save/Load INI) | Page tabs | Register table with field controls
+//
+// Confirmed backend protocol:
+//   Read:  {"type":"setget","path":busPath,"value":"00000000808200ab"} → {"type":"value","value":"000000000082ab12","ok":true}
+//   Write: {"type":"set","path":busPath,"value":"0000000000820082"}
+//   value is always 16-char zero-padded hex (full 64-bit); mask to dataWidth bits
+//
+// INI Import flow (confirmed):
+//   1. POST /api/ini/import with multipart file → {"registers":{"0x0082":171,...}}
+//   2. Iterate map, send {"type":"set","path":busPath,"value":"..."} per register
+//   3. 10ms delay between writes (hardware requirement)
 
-import { useCallback } from "react";
-import { useAppStore } from "@/store/useAppStore";
+import { useCallback, useEffect } from "react";
+import { useAppStore, fetchSchema, postIniImport } from "@/store/useAppStore";
 import { RegisterRow } from "@/components/register/RegisterRow";
 import { useWebSocket } from "@/hooks/useWebSocket";
 import {
@@ -11,7 +21,6 @@ import {
   packWriteValue,
   unpackResponseData,
   generateIniContent,
-  parseIniContent,
   sleep,
 } from "@/lib/bitfield";
 import {
@@ -21,6 +30,7 @@ import {
   ChevronRight,
   Database,
   AlertCircle,
+  Loader2,
 } from "lucide-react";
 import { toast } from "sonner";
 
@@ -33,16 +43,26 @@ export function RegisterEditor() {
     setSelectedPageIndex,
     registerValues,
     setRegisterValue,
+    setSchema,
     setIgnoreUpdates,
     wsConnected,
   } = useAppStore();
 
-  const { sendSetGet, sendSet } = useWebSocket();
+  const { sendSetGet, sendSet, sendLs } = useWebSocket();
 
   const device = devices.find((d) => d.id === selectedDeviceId);
   const schema = selectedDeviceId ? schemas[selectedDeviceId] : null;
 
-  if (!device || !schema) {
+  // Lazy-load schema from /api/devices/:id/schema when device selected but schema missing
+  useEffect(() => {
+    if (selectedDeviceId && !schema) {
+      fetchSchema(selectedDeviceId)
+        .then((s) => setSchema(selectedDeviceId, s))
+        .catch((err) => toast.error(`Schema load failed: ${err}`));
+    }
+  }, [selectedDeviceId, schema, setSchema]);
+
+  if (!device) {
     return (
       <div className="flex-1 flex items-center justify-center">
         <div className="text-center text-slate-400">
@@ -56,9 +76,23 @@ export function RegisterEditor() {
     );
   }
 
+  if (!schema) {
+    return (
+      <div className="flex-1 flex items-center justify-center">
+        <div className="text-center text-slate-400">
+          <Loader2 className="w-8 h-8 mx-auto mb-3 opacity-60 animate-spin" />
+          <div className="text-sm font-medium">Loading schema…</div>
+          <div className="font-mono-data text-xs mt-1">{device.busPath}</div>
+        </div>
+      </div>
+    );
+  }
+
   const currentPage = schema.pages[selectedPageIndex];
 
   // ─── Read all registers on current page ──────────────────────────────────
+  // Protocol: setget with read-address packed into 64-bit value
+  // Response value is 16-char hex; mask lower dataWidth bits
 
   const handleRefreshPage = useCallback(async () => {
     if (!wsConnected) {
@@ -67,16 +101,29 @@ export function RegisterEditor() {
     }
 
     setIgnoreUpdates(true);
+    let successCount = 0;
+    let errorCount = 0;
+
     try {
       for (const reg of currentPage.registers) {
-        const readHex = packReadValue(device, reg.addrLow);
-        const response = await sendSetGet(device.busPath, readHex);
-        const data = unpackResponseData(response, device.dataWidth);
-        setRegisterValue(device.id, reg.addrLow, data);
+        try {
+          const readHex = packReadValue(device, reg.addrLow);
+          const response = await sendSetGet(device.busPath, readHex);
+          // response is 16-char hex; unpack to dataWidth bits
+          const data = unpackResponseData(response, device.dataWidth);
+          setRegisterValue(device.id, reg.addrLow, data);
+          successCount++;
+        } catch (err) {
+          errorCount++;
+          console.warn(`Read failed for 0x${reg.addrLow.toString(16).padStart(4, "0")}: ${err}`);
+        }
       }
-      toast.success(`Refreshed ${currentPage.name} page`);
-    } catch (err) {
-      toast.error(`Read failed: ${err}`);
+
+      if (errorCount === 0) {
+        toast.success(`Refreshed ${currentPage.name} — ${successCount} registers`);
+      } else {
+        toast.warning(`Refreshed ${successCount} registers, ${errorCount} errors`);
+      }
     } finally {
       setIgnoreUpdates(false);
     }
@@ -89,7 +136,25 @@ export function RegisterEditor() {
     setIgnoreUpdates,
   ]);
 
+  // ─── Discover available paths via LS ─────────────────────────────────────
+  // {"type":"ls","pattern":"/debug/hw/lms7002m/*"} → paths array
+
+  const handleDiscoverPaths = useCallback(async () => {
+    if (!wsConnected) {
+      toast.error("Not connected");
+      return;
+    }
+    try {
+      const chipName = device.busPath.split("/")[3]; // e.g. "lms7002m"
+      const paths = await sendLs(`/debug/hw/${chipName}/*`);
+      toast.info(`Available paths for ${chipName}: ${paths.join(", ")}`);
+    } catch (err) {
+      toast.error(`LS failed: ${err}`);
+    }
+  }, [wsConnected, device, sendLs]);
+
   // ─── Export INI ──────────────────────────────────────────────────────────
+  // Generate INI from current register values in memory
 
   const handleExportIni = useCallback(() => {
     const deviceRegs = registerValues[device.id] || {};
@@ -105,6 +170,10 @@ export function RegisterEditor() {
   }, [device, registerValues]);
 
   // ─── Import INI ──────────────────────────────────────────────────────────
+  // Confirmed flow:
+  //   1. POST /api/ini/import (multipart) → {"registers":{"0x0082":171,...}}
+  //   2. Iterate map, send set message per register with 10ms delay
+  //   3. Update local state
 
   const handleImportIni = useCallback(() => {
     const input = document.createElement("input");
@@ -114,29 +183,68 @@ export function RegisterEditor() {
       const file = (e.target as HTMLInputElement).files?.[0];
       if (!file) return;
 
-      const text = await file.text();
-      const parsed = parseIniContent(text);
-      if (!parsed) {
-        toast.error("Failed to parse INI file");
-        return;
+      let parsed: Record<string, number>;
+
+      if (wsConnected) {
+        // Use backend parser: POST /api/ini/import
+        try {
+          toast.info("Parsing INI via backend…");
+          parsed = await postIniImport(file);
+        } catch (err) {
+          toast.error(`INI parse failed: ${err}`);
+          return;
+        }
+      } else {
+        // Offline fallback: parse client-side
+        try {
+          const text = await file.text();
+          parsed = parseIniClientSide(text);
+        } catch (err) {
+          toast.error(`INI parse failed: ${err}`);
+          return;
+        }
       }
 
       const count = Object.keys(parsed).length;
-      toast.info(`Importing ${count} registers (10ms delay between writes)...`);
+      if (count === 0) {
+        toast.error("No registers found in INI file");
+        return;
+      }
+
+      toast.info(`Importing ${count} registers (10ms delay between writes)…`);
 
       setIgnoreUpdates(true);
+      let written = 0;
+      let errors = 0;
+
       try {
         for (const [addrStr, value] of Object.entries(parsed)) {
-          const addr = Number(addrStr);
+          // addrStr may be "0x0082" or "130" etc.
+          const addr = addrStr.startsWith("0x") || addrStr.startsWith("0X")
+            ? parseInt(addrStr, 16)
+            : parseInt(addrStr, 10);
+
+          // Update local state immediately
           setRegisterValue(device.id, addr, value);
 
           if (wsConnected) {
-            const hexValue = packWriteValue(device, addr, value);
-            await sendSet(device.busPath, hexValue);
-            await sleep(10); // 10ms hardware requirement
+            try {
+              const hexValue = packWriteValue(device, addr, value);
+              await sendSet(device.busPath, hexValue);
+              written++;
+            } catch (err) {
+              errors++;
+              console.warn(`Write failed for 0x${addr.toString(16)}: ${err}`);
+            }
+            await sleep(10); // 10ms hardware requirement between writes
           }
         }
-        toast.success(`Imported ${count} registers`);
+
+        if (errors === 0) {
+          toast.success(`Imported ${count} registers${wsConnected ? ` (${written} written to hardware)` : " (offline — not written)"}`);
+        } else {
+          toast.warning(`Imported ${count} registers, ${errors} write errors`);
+        }
       } catch (err) {
         toast.error(`Import failed: ${err}`);
       } finally {
@@ -149,7 +257,7 @@ export function RegisterEditor() {
   return (
     <div className="flex-1 flex flex-col h-full overflow-hidden">
       {/* Toolbar */}
-      <div className="flex items-center gap-2 px-4 py-2 border-b border-border/60 bg-white/60 shrink-0">
+      <div className="flex items-center gap-2 px-4 py-2 border-b border-border/60 bg-white/60 shrink-0 flex-wrap">
         {/* Device info */}
         <div className="flex items-center gap-2 mr-2">
           <span className="text-sm font-semibold text-slate-800">
@@ -293,7 +401,37 @@ export function RegisterEditor() {
         <span className="font-mono-data">
           {device.busPath}
         </span>
+        {wsConnected && (
+          <button
+            onClick={handleDiscoverPaths}
+            className="ml-auto text-xs text-sky-500 hover:text-sky-700 underline"
+          >
+            LS paths
+          </button>
+        )}
       </div>
     </div>
   );
+}
+
+// ─── Client-side INI parser (offline fallback) ────────────────────────────────
+// Used when backend is not available; mirrors backend's INI format
+
+function parseIniClientSide(text: string): Record<string, number> {
+  const result: Record<string, number> = {};
+  for (const line of text.split("\n")) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith(";") || trimmed.startsWith("[")) continue;
+    const eqIdx = trimmed.indexOf("=");
+    if (eqIdx === -1) continue;
+    const key = trimmed.slice(0, eqIdx).trim();
+    const val = trimmed.slice(eqIdx + 1).trim();
+    const numVal = val.startsWith("0x") || val.startsWith("0X")
+      ? parseInt(val, 16)
+      : parseInt(val, 10);
+    if (!isNaN(numVal)) {
+      result[key] = numVal;
+    }
+  }
+  return result;
 }
